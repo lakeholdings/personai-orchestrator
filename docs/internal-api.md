@@ -47,7 +47,7 @@ X-PAI-Idempotency-Key: <uuid>          (required on every POST/PUT/DELETE)
 ```json
 {
   "source_event_at": "2026-12-12T04:40:00Z",     // the Stripe event's time; older ones are ignored
-  "plan": "personal_monthly",
+  "plan": "personai_99_monthly",
   "status": "active",                            // trialing | active | past_due | unpaid | canceled | none
   "current_period_start": "…", "current_period_end": "…",
   "grace_ends_at": null, "cancel_at_period_end": false,
@@ -120,4 +120,4 @@ The orchestrator sends usage to Stripe Billing meters itself, using a restricted
 
 - The Replit backend's production URL (the Replit agent will supply it).
 - Which hostnames become production (`internal.person.ai`, `api.person.ai`).
-- The hosted-AI allowance and overage prices, which fill `hosted_ai` in §2.
+- The size of the AI usage built into the $99/month plan, and the price of usage beyond it (fills `hosted_ai` in §2). Pricing agreed 2026-12-12: $99/month includes some AI usage, then pay as you go; BYOK accounts pay $99/month and their provider directly (`byok_allowed: true`, no token billing).
