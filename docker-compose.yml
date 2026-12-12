@@ -1,0 +1,20 @@
+# Local development only: Postgres, Redis and two orchestrator copies behind no proxy.
+services:
+  postgres:
+    image: postgres:17
+    environment: { POSTGRES_USER: pai, POSTGRES_PASSWORD: pai, POSTGRES_DB: pai }
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7.4
+    ports: ["6379:6379"]
+  orchestrator:
+    build: .
+    depends_on: [postgres, redis]
+    environment:
+      DATABASE_URL: postgres://pai:pai@postgres:5432/pai
+      REDIS_URL: redis://redis:6379/0
+      INTERNAL_SECRET_REPLIT_TO_ORCH: dev-only-secret-change-me-0123456789abcdef
+      PUBLIC_API_URL: http://localhost:8080
+      RELAY_PUBLIC_URL: ws://localhost:8080/device
+      MCP_PUBLIC_URL: http://localhost:8080/mcp
+    ports: ["8080:8080"]

@@ -1,0 +1,49 @@
+import { z } from "zod";
+
+/** Every setting comes from the environment. Secrets are never logged. */
+const Env = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().default(8080),
+  HOST: z.string().default("0.0.0.0"),
+  /** Public base URL of this service's API, e.g. https://staging-api.person.ai */
+  PUBLIC_API_URL: z.string().url().default("http://localhost:8080"),
+  /** What the desktop app is told to dial, e.g. wss://staging-relay.person.ai/device */
+  RELAY_PUBLIC_URL: z.string().default("ws://localhost:8080/device"),
+  /** The public MCP endpoint AI services call, e.g. https://staging-mcp.person.ai/mcp */
+  MCP_PUBLIC_URL: z.string().default("http://localhost:8080/mcp"),
+  /** Where people approve a computer link (the Replit website page). */
+  LINK_PAGE_URL: z.string().default("https://person.ai/link"),
+  DATABASE_URL: z.string().min(1),
+  /** Empty = single instance, in-memory routing (development and tests only). */
+  REDIS_URL: z.string().optional().default(""),
+  /** Unique per running copy; defaults to a random id. */
+  INSTANCE_ID: z.string().optional(),
+  /** HMAC secrets for the internal API. Comma-separated: two values during a rotation. */
+  INTERNAL_SECRET_REPLIT_TO_ORCH: z.string().min(32),
+  INTERNAL_SECRET_ORCH_TO_REPLIT: z.string().min(32).optional(),
+  REPLIT_INTERNAL_API_URL: z.string().optional(),
+  /** Desktop app release info served in device state. */
+  APP_LATEST_VERSION: z.string().default("0.1.0"),
+  APP_MIN_SUPPORTED_VERSION: z.string().default("0.1.0"),
+  APP_DOWNLOAD_URL: z.string().default("https://person.ai/download/windows"),
+  /** Seconds an AI request waits for the computer's answer. */
+  MCP_REPLY_TIMEOUT_S: z.coerce.number().int().positive().default(120),
+  /** Requests per minute allowed per key (burst = the same number). */
+  RATE_LIMIT_PER_KEY_PER_MIN: z.coerce.number().int().positive().default(600),
+  /** Browser origins allowed to call the user API with a user token (comma-separated). */
+  CORS_ORIGINS: z.string().default("https://person.ai,https://www.person.ai"),
+  LOG_LEVEL: z.string().default("info"),
+});
+
+export type Config = z.infer<typeof Env> & { INSTANCE_ID: string };
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const parsed = Env.safeParse(env);
+  if (!parsed.success) {
+    // Name the bad settings, never their values.
+    const names = parsed.error.issues.map((i) => i.path.join(".")).join(", ");
+    throw new Error(`Invalid configuration: ${names}`);
+  }
+  const c = parsed.data;
+  return { ...c, INSTANCE_ID: c.INSTANCE_ID ?? `inst_${Math.random().toString(36).slice(2, 10)}` };
+}

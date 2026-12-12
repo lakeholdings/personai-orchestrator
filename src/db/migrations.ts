@@ -1,0 +1,156 @@
+/**
+ * Database migrations, applied in order, each once. Never edit one that has shipped:
+ * add a new entry. Keep each change backward compatible with the previous release,
+ * because a rollback only switches the image back, never the schema.
+ */
+export const MIGRATIONS: { id: string; sql: string }[] = [
+  {
+    id: "001_init",
+    sql: `
+create table accounts (
+  id text primary key,
+  email text not null,
+  display_name text,
+  status text not null default 'active' check (status in ('active','suspended','deleted')),
+  stripe_customer_id text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table entitlements (
+  account_id text primary key references accounts(id) on delete cascade,
+  plan text not null default '',
+  status text not null default 'none'
+    check (status in ('trialing','active','past_due','unpaid','canceled','none')),
+  current_period_start timestamptz,
+  current_period_end timestamptz,
+  grace_ends_at timestamptz,
+  cancel_at_period_end boolean not null default false,
+  computers_allowed int not null default 1,
+  hosted_ai jsonb not null default '{}'::jsonb,
+  byok_allowed boolean not null default false,
+  max_file_mb int not null default 512,
+  source_event_at timestamptz not null,
+  updated_at timestamptz not null default now()
+);
+
+-- A computer waiting to be linked ("TV sign-in"). Only a hash of the poll token is kept.
+create table device_links (
+  poll_token_sha256 text primary key,
+  user_code text not null unique,
+  device_name text not null,
+  os text not null,
+  os_version text not null,
+  app_version text not null,
+  status text not null default 'pending' check (status in ('pending','approved','denied','delivered')),
+  account_id text references accounts(id) on delete cascade,
+  approved_name text,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+
+create table devices (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  name text not null,
+  token_sha256 text not null unique,
+  os text not null default '',
+  os_version text not null default '',
+  app_version text not null default '',
+  created_at timestamptz not null default now(),
+  unlinked_at timestamptz,
+  last_seen_at timestamptz,
+  last_status jsonb,
+  last_jobs jsonb,
+  jobs_as_of timestamptz
+);
+create index devices_account on devices(account_id) where unlinked_at is null;
+
+create table api_keys (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  name text not null,
+  prefix text not null,
+  sha256 text not null unique,
+  scopes text[] not null,
+  allowed_clients text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  expires_at timestamptz,
+  revoked_at timestamptz,
+  last_used_at timestamptz
+);
+create index api_keys_device on api_keys(device_id);
+
+-- Which AI apps (and from where) have used a key: "new app connected".
+create table key_clients (
+  key_id text not null references api_keys(id) on delete cascade,
+  client_name text not null,
+  ip text not null default '',
+  first_seen_at timestamptz not null default now(),
+  primary key (key_id, client_name, ip)
+);
+
+-- Short-lived tokens Replit mints for a signed-in person's browser or phone.
+create table user_tokens (
+  token_sha256 text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  session_id text not null,
+  scopes text[] not null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked_at timestamptz
+);
+create index user_tokens_session on user_tokens(session_id);
+
+create table notifications (
+  id text primary key,
+  account_id text references accounts(id) on delete cascade,  -- null = everyone
+  device_id text references devices(id) on delete cascade,     -- null = every computer of the account
+  body jsonb not null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz
+);
+
+-- Internal API idempotency: the first answer to a key is replayed for 24 h.
+create table idempotency (
+  key text primary key,
+  fingerprint text not null,
+  status int not null,
+  body jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- The usage ledger. Append-only; billing reads from here.
+create table usage_events (
+  id bigserial primary key,
+  at timestamptz not null default now(),
+  account_id text not null,
+  device_id text,
+  key_id text,
+  kind text not null,          -- mcp_session | tool_call | mcp_request
+  tool text,
+  outcome text,                -- ok | error | refused | timeout | offline
+  bytes_in int not null default 0,
+  bytes_out int not null default 0,
+  duration_ms int,
+  client text
+);
+create index usage_events_account_at on usage_events(account_id, at);
+
+-- Tool activity the PC uploads when the owner turned it on (names and outcomes only).
+create table activity (
+  id bigserial primary key,
+  device_id text not null references devices(id) on delete cascade,
+  at timestamptz not null,
+  key_id text,
+  client text,
+  tool text not null,
+  outcome text not null,
+  reason text,
+  duration_ms int
+);
+create index activity_device_at on activity(device_id, at);
+`,
+  },
+];

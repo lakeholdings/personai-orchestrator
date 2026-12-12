@@ -1,0 +1,170 @@
+/**
+ * The internal API Replit calls (docs/internal-api.md §1–3). Every request is HMAC-signed
+ * and carries an idempotency key; nothing here ever returns a secret other than a user token.
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import type { Ctx } from "../context.js";
+import { sha256Hex } from "../util/crypto.js";
+import { splitSecrets, verify } from "../util/signing.js";
+import { getAccount, setEntitlements, subscriptionFor, upsertAccount } from "../store/accounts.js";
+import { devicesForAccount, unlinkDevice } from "../store/devices.js";
+import { mintUserToken, revokeSession } from "../store/userTokens.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    rawBody?: string;
+  }
+}
+
+const ts = z.string().datetime({ offset: true });
+
+const AccountBody = z.object({
+  email: z.string().email().max(320),
+  display_name: z.string().max(200).nullish(),
+  status: z.enum(["active", "suspended", "deleted"]).default("active"),
+  stripe_customer_id: z.string().max(100).nullish(),
+  created_at: ts.optional(),
+  updated_at: ts.optional(),
+});
+
+const EntitlementsBody = z.object({
+  source_event_at: ts,
+  plan: z.string().max(100),
+  status: z.enum(["trialing", "active", "past_due", "unpaid", "canceled", "none"]),
+  current_period_start: ts.nullish(),
+  current_period_end: ts.nullish(),
+  grace_ends_at: ts.nullish(),
+  cancel_at_period_end: z.boolean().default(false),
+  computers_allowed: z.number().int().min(0).max(1000),
+  hosted_ai: z.record(z.string(), z.unknown()).default({}),
+  byok_allowed: z.boolean().default(false),
+  max_file_mb: z.number().int().min(1).max(512).default(512),
+});
+
+const UserTokenBody = z.object({
+  account_id: z.string().min(1).max(100),
+  session_id: z.string().min(1).max(200),
+  scopes: z.array(z.enum(["owner", "approve"])).min(1).default(["owner"]),
+  client: z.object({ ip: z.string().max(64).nullish(), user_agent: z.string().max(500).nullish() }).optional(),
+});
+
+const idOf = (req: FastifyRequest) => (req.params as { id: string }).id;
+
+export async function internalRoutes(app: FastifyInstance, ctx: Ctx) {
+  const secrets = splitSecrets(ctx.config.INTERNAL_SECRET_REPLIT_TO_ORCH);
+
+  const signed = async (req: FastifyRequest, reply: FastifyReply) => {
+    const v = verify(
+      secrets,
+      { timestamp: req.headers["x-pai-timestamp"] as string, signature: req.headers["x-pai-signature"] as string },
+      req.method,
+      req.url,
+      req.rawBody ?? "",
+    );
+    if (v !== "ok") return reply.code(401).send({ error: "unauthorized", message: `signature ${v}` });
+  };
+
+  /** Replays the first answer to an idempotency key; a different request with the same key is a 409. */
+  const idempotent =
+    (handler: (req: FastifyRequest, reply: FastifyReply) => Promise<{ status: number; body: unknown }>) =>
+    async (req: FastifyRequest, reply: FastifyReply) => {
+      const key = req.headers["x-pai-idempotency-key"];
+      if (typeof key !== "string" || key.length < 8 || key.length > 200) {
+        return reply.code(400).send({ error: "bad_request", message: "X-PAI-Idempotency-Key is required" });
+      }
+      const fp = sha256Hex(`${req.method} ${req.url} ${req.rawBody ?? ""}`);
+      const prior = await ctx.db.query<{ fingerprint: string; status: number; body: unknown }>(
+        "select fingerprint, status, body from idempotency where key = $1 and created_at > now() - interval '24 hours'",
+        [key],
+      );
+      const p = prior.rows[0];
+      if (p) {
+        if (p.fingerprint !== fp) return reply.code(409).send({ error: "idempotency_conflict", message: "key reused for a different request" });
+        return reply.code(p.status).header("x-pai-replayed", "true").send(p.body);
+      }
+      const out = await handler(req, reply);
+      // User tokens are secrets: never store them for replay. A retry mints a fresh one.
+      const storeBody = req.url.startsWith("/internal/v1/user-tokens") && out.status < 300 ? null : out.body;
+      await ctx.db.query(
+        "insert into idempotency (key, fingerprint, status, body) values ($1,$2,$3,$4) on conflict (key) do nothing",
+        [key, fp, out.status, storeBody === null ? null : JSON.stringify(storeBody)],
+      );
+      return reply.code(out.status).send(out.body);
+    };
+
+  app.register(async (r) => {
+    r.addHook("preHandler", signed);
+
+    r.put<{ Params: { id: string } }>("/internal/v1/accounts/:id", idempotent(async (req) => {
+      const b = AccountBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      await upsertAccount(ctx.db, {
+        id: idOf(req), email: b.data.email, display_name: b.data.display_name ?? null,
+        status: b.data.status, stripe_customer_id: b.data.stripe_customer_id ?? null,
+      });
+      if (b.data.status !== "active") await stateChangedForAccount(ctx, idOf(req));
+      return { status: 200, body: { ok: true } };
+    }));
+
+    r.get<{ Params: { id: string } }>("/internal/v1/accounts/:id", async (req, reply) => {
+      const a = await getAccount(ctx.db, idOf(req));
+      if (!a) return reply.code(404).send({ error: "not_found" });
+      const devices = await devicesForAccount(ctx.db, a.id);
+      return {
+        account: a,
+        subscription: await subscriptionFor(ctx.db, a.id),
+        devices: devices.map((d) => ({ id: d.id, name: d.name, last_seen_at: d.last_seen_at })),
+      };
+    });
+
+    r.put<{ Params: { id: string } }>("/internal/v1/accounts/:id/entitlements", idempotent(async (req) => {
+      const b = EntitlementsBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      if (!(await getAccount(ctx.db, idOf(req)))) return { status: 404, body: { error: "unknown_account" } };
+      const applied = await setEntitlements(ctx.db, idOf(req), {
+        ...b.data,
+        current_period_start: b.data.current_period_start ?? null,
+        current_period_end: b.data.current_period_end ?? null,
+        grace_ends_at: b.data.grace_ends_at ?? null,
+      });
+      if (applied) await stateChangedForAccount(ctx, idOf(req));
+      return { status: 200, body: { ok: true, applied } };
+    }));
+
+    r.delete<{ Params: { id: string } }>("/internal/v1/accounts/:id", idempotent(async (req) => {
+      const a = await getAccount(ctx.db, idOf(req));
+      if (!a) return { status: 404, body: { error: "not_found" } };
+      await upsertAccount(ctx.db, { ...a, status: "deleted" });
+      for (const d of await devicesForAccount(ctx.db, a.id)) {
+        await unlinkDevice(ctx.db, d.id);
+        for (const sid of await ctx.hub.sessionsForDevice(d.id)) await ctx.hub.endSession(sid, "account_deleted", { tellDevice: true });
+        await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
+      }
+      await ctx.db.query("update user_tokens set revoked_at = now() where account_id = $1 and revoked_at is null", [a.id]);
+      return { status: 202, body: { ok: true } };
+    }));
+
+    r.post("/internal/v1/user-tokens", idempotent(async (req) => {
+      const b = UserTokenBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      const a = await getAccount(ctx.db, b.data.account_id);
+      if (!a || a.status !== "active") return { status: 403, body: { error: "account_not_active" } };
+      const t = await mintUserToken(ctx.db, { account_id: a.id, session_id: b.data.session_id, scopes: b.data.scopes });
+      return { status: 200, body: { token: t.token, expires_at: t.expires_at.toISOString() } };
+    }));
+
+    r.post("/internal/v1/user-tokens/revoke", idempotent(async (req) => {
+      const b = z.object({ session_id: z.string().min(1) }).safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request" } };
+      return { status: 200, body: { ok: true, revoked: await revokeSession(ctx.db, b.data.session_id) } };
+    }));
+  });
+}
+
+/** Every computer of the account re-reads its state now (keys, subscription). */
+export async function stateChangedForAccount(ctx: Ctx, accountId: string): Promise<void> {
+  for (const d of await devicesForAccount(ctx.db, accountId)) {
+    await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
+  }
+}

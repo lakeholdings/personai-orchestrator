@@ -1,0 +1,109 @@
+import type { Db } from "../db/pool.js";
+import type { Account, Subscription, SubscriptionStatus } from "../contracts.js";
+
+export interface AccountRow {
+  id: string;
+  email: string;
+  display_name: string | null;
+  status: "active" | "suspended" | "deleted";
+  stripe_customer_id: string | null;
+}
+
+export async function getAccount(db: Db, id: string): Promise<AccountRow | null> {
+  const r = await db.query<AccountRow>(
+    "select id, email, display_name, status, stripe_customer_id from accounts where id = $1",
+    [id],
+  );
+  return r.rows[0] ?? null;
+}
+
+export function toWireAccount(a: AccountRow): Account {
+  return { id: a.id, email: a.email, display_name: a.display_name };
+}
+
+export async function upsertAccount(
+  db: Db,
+  a: { id: string; email: string; display_name: string | null; status: AccountRow["status"]; stripe_customer_id: string | null },
+): Promise<void> {
+  await db.query(
+    `insert into accounts (id, email, display_name, status, stripe_customer_id)
+     values ($1,$2,$3,$4,$5)
+     on conflict (id) do update set email = excluded.email, display_name = excluded.display_name,
+       status = excluded.status, stripe_customer_id = excluded.stripe_customer_id, updated_at = now()`,
+    [a.id, a.email, a.display_name, a.status, a.stripe_customer_id],
+  );
+}
+
+export interface Entitlements {
+  plan: string;
+  status: SubscriptionStatus;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  grace_ends_at: string | null;
+  cancel_at_period_end: boolean;
+  computers_allowed: number;
+  hosted_ai: Record<string, unknown>;
+  byok_allowed: boolean;
+  max_file_mb: number;
+  source_event_at: string;
+}
+
+/** Applies entitlements unless a newer Stripe event was already applied. Returns whether it applied. */
+export async function setEntitlements(db: Db, accountId: string, e: Entitlements): Promise<boolean> {
+  const r = await db.query(
+    `insert into entitlements (account_id, plan, status, current_period_start, current_period_end, grace_ends_at,
+        cancel_at_period_end, computers_allowed, hosted_ai, byok_allowed, max_file_mb, source_event_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+     on conflict (account_id) do update set plan = excluded.plan, status = excluded.status,
+        current_period_start = excluded.current_period_start, current_period_end = excluded.current_period_end,
+        grace_ends_at = excluded.grace_ends_at, cancel_at_period_end = excluded.cancel_at_period_end,
+        computers_allowed = excluded.computers_allowed, hosted_ai = excluded.hosted_ai,
+        byok_allowed = excluded.byok_allowed, max_file_mb = excluded.max_file_mb,
+        source_event_at = excluded.source_event_at, updated_at = now()
+      where entitlements.source_event_at <= excluded.source_event_at`,
+    [
+      accountId, e.plan, e.status, e.current_period_start, e.current_period_end, e.grace_ends_at,
+      e.cancel_at_period_end, e.computers_allowed, JSON.stringify(e.hosted_ai), e.byok_allowed, e.max_file_mb,
+      e.source_event_at,
+    ],
+  );
+  return (r.rowCount ?? 0) > 0;
+}
+
+const iso = (d: Date | null) => (d ? d.toISOString().replace(/\.\d{3}Z$/, "Z") : null);
+
+export async function subscriptionFor(db: Db, accountId: string): Promise<Subscription> {
+  const r = await db.query<{
+    plan: string; status: SubscriptionStatus; current_period_end: Date | null; grace_ends_at: Date | null;
+    cancel_at_period_end: boolean; computers_allowed: number;
+  }>(
+    `select plan, status, current_period_end, grace_ends_at, cancel_at_period_end, computers_allowed
+       from entitlements where account_id = $1`,
+    [accountId],
+  );
+  const linked = await countLinkedDevices(db, accountId);
+  const e = r.rows[0];
+  if (!e) {
+    return {
+      status: "none", plan: "", current_period_end: null, grace_ends_at: null,
+      cancel_at_period_end: false, computers_allowed: 0, computers_linked: linked,
+    };
+  }
+  return {
+    status: e.status,
+    plan: e.plan,
+    current_period_end: iso(e.current_period_end),
+    grace_ends_at: iso(e.grace_ends_at),
+    cancel_at_period_end: e.cancel_at_period_end,
+    computers_allowed: e.computers_allowed,
+    computers_linked: linked,
+  };
+}
+
+export async function countLinkedDevices(db: Db, accountId: string): Promise<number> {
+  const r = await db.query<{ n: string }>(
+    "select count(*) as n from devices where account_id = $1 and unlinked_at is null",
+    [accountId],
+  );
+  return Number(r.rows[0]?.n ?? 0);
+}
