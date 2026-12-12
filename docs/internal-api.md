@@ -136,4 +136,4 @@ The orchestrator sends usage to Stripe Billing meters itself, using a restricted
 
 - The Replit backend's production URL (the Replit agent will supply it).
 - Which hostnames become production (`internal.person.ai`, `api.person.ai`).
-- The size of the AI usage built into the $99/month plan, and the price of usage beyond it (fills `hosted_ai` in §2). Pricing agreed 2026-12-12: $99/month includes some AI usage, then pay as you go; BYOK accounts pay $99/month and their provider directly (`byok_allowed: true`, no token billing).
+- Decided: the plan includes $30 of AI usage a month at customer price (a 2x markup on our model cost), pooled per account. Still open: the default auto top-up amount. Pricing agreed 2026-12-12: $99/month includes some AI usage, then pay as you go; BYOK accounts pay $99/month and their provider directly (`byok_allowed: true`, no token billing).
