@@ -51,14 +51,30 @@ X-PAI-Idempotency-Key: <uuid>          (required on every POST/PUT/DELETE)
   "status": "active",                            // trialing | active | past_due | unpaid | canceled | none
   "current_period_start": "…", "current_period_end": "…",
   "grace_ends_at": null, "cancel_at_period_end": false,
-  "computers_allowed": 1,
-  "hosted_ai": { "enabled": true, "monthly_allowance_cents": 1000, "overage_allowed": true },
+  "computers_allowed": 3,                        // = the subscription's computer quantity
+  "hosted_ai": {
+    "enabled": true,
+    "monthly_allowance_cents": 3000,             // included usage at customer price, pooled across all computers
+    "auto_topup": { "enabled": true, "amount_cents": 2000, "when_below_cents": 500 }
+  },
   "byok_allowed": true,
   "max_file_mb": 512
 }
 ```
 ← `200 { "ok": true, "applied": true }` (`applied: false` when an older event arrives late).
 The orchestrator maps this to `subscription` in `GET /v1/device/state`. Within 60 s it also sends `state_changed` to the account's computers, so an AI is switched on or off right away.
+
+**Pricing this carries (agreed 2026-12-12):** $99/month for the first computer, $50 for the second, $24 for the third, then $10 for each one after that, set up in Stripe as graduated tiers on one per-computer price. The plan includes AI usage at our marked-up price, pooled across the account's computers. When the pool runs out, credits top up automatically by default, and the owner can turn that off. BYOK accounts pay the same per-computer prices and pay their AI provider directly.
+
+### Add usage credits (after a top-up or purchase)
+`POST /accounts/{account_id}/credits`
+```json
+{ "credit_id": "cr_…", "amount_cents": 2000, "reason": "auto_topup" | "purchase" | "refund" | "goodwill",
+  "stripe_payment_intent": "pi_…", "at": "…" }
+```
+← `200 { "ok": true, "balance_cents": 2350 }`. `credit_id` makes it safe to send twice.
+
+Auto top-up works like this. When the balance falls below `when_below_cents`, the orchestrator sends a `credits_low` event (§4). Replit charges `amount_cents` to the saved card, then calls this endpoint. If the charge fails, Replit sends nothing. Hosted AI pauses at zero, with a "top up to continue" message, and outside AIs keep working because they don't use our models.
 
 ### Delete an account
 `DELETE /accounts/{account_id}` ← `202`. This unlinks every computer, revokes every key, deletes BYOK keys and files, and keeps only the usage records the law requires (with no prompts or pictures). It finishes within 30 days.
@@ -98,7 +114,7 @@ The app calls `POST /v1/device/billing/portal` on the orchestrator, which calls:
 { "events": [ { "id": "evt_…", "type": "device_offline", "account_id": "acct_…", "at": "…",
                 "data": { "device_id": "dev_…", "device_name": "Office PC", "offline_since": "…" } } ] }
 ```
-These are types Replit may turn into email or push messages: `device_linked`, `device_offline` (down for over 30 min), `new_ai_client`, `usage_80_percent`, `usage_allowance_used`, `daily_cap_reached`, `byok_key_failed`, `account_flagged` (moderation hold). Replit answers `200`, and duplicates (same `id`) are ignored.
+These are types Replit may turn into email or push messages: `device_linked`, `device_offline` (down for over 30 min), `new_ai_client`, `usage_80_percent`, `usage_allowance_used`, `daily_cap_reached`, `byok_key_failed`, `account_flagged` (moderation hold), `credits_low` (data: `balance_cents`, `topup_cents`: charge and then post §2 credits when auto top-up is on). Replit answers `200`, and duplicates (same `id`) are ignored.
 
 ### Read an account (repair path)
 `GET {replit}/internal/v1/accounts/{account_id}` ← the same bodies as the two PUTs in §2 combined, which is used when the orchestrator sees an unknown account.
