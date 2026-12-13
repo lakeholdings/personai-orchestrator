@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/personai-deploy (root:root 0755). The only thing the deploy user may run, via sudo.
+#   personai-deploy deploy sha256:<64 hex>   pull that exact image, start it, wait for /readyz, roll back on failure
+#   personai-deploy rollback                 go back to the previous digest
+#   personai-deploy status                   show the running digest and readiness
+set -euo pipefail
+umask 077
+DIR=/opt/personai
+IMAGE=ghcr.io/lakeholdings/personai-orchestrator
+STATE="$DIR/state"
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"; flock -w 300 9 || { echo "another deploy is running" >&2; exit 75; }
+
+bind_ip() { sed -n 's/^ORCH_BIND=//p' "$DIR/.env"; }
+compose() { ORCH_DIGEST="$1" docker compose --project-directory "$DIR" -f "$DIR/compose.yml" "${@:2}"; }
+
+ready() {
+  local ip; ip="$(bind_ip)"
+  for _ in $(seq 1 45); do
+    curl -fsS --max-time 2 "http://$ip:8080/readyz" >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
+start() {   # $1 = digest
+  docker pull --quiet "$IMAGE@$1" >/dev/null
+  compose "$1" up -d --remove-orphans
+  ready
+}
+
+log() { printf '%s %s %s\n' "$(date -u +%FT%TZ)" "${SUDO_USER:-root}" "$*" >> "$STATE/history.log"; echo "$*"; }
+
+case "${1:-}" in
+  deploy)
+    d="${2:-}"
+    [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "usage: deploy sha256:<64 hex>" >&2; exit 64; }
+    prev="$(cat "$STATE/current" 2>/dev/null || true)"
+    if start "$d"; then
+      [[ -n "$prev" && "$prev" != "$d" ]] && echo "$prev" > "$STATE/previous"
+      echo "$d" > "$STATE/current"
+      log "deployed $d"
+    else
+      log "FAILED $d (not ready); rolling back to ${prev:-nothing}"
+      [[ -n "$prev" ]] && start "$prev" || true
+      exit 1
+    fi ;;
+  rollback)
+    prev="$(cat "$STATE/previous" 2>/dev/null || true)"
+    [[ -n "$prev" ]] || { echo "no previous release" >&2; exit 1; }
+    cur="$(cat "$STATE/current" 2>/dev/null || true)"
+    start "$prev" || { log "rollback to $prev not ready"; exit 1; }
+    echo "$prev" > "$STATE/current"; [[ -n "$cur" ]] && echo "$cur" > "$STATE/previous"
+    log "rolled back to $prev" ;;
+  status)
+    echo "current:  $(cat "$STATE/current" 2>/dev/null || echo none)"
+    echo "previous: $(cat "$STATE/previous" 2>/dev/null || echo none)"
+    if curl -fsS --max-time 2 "http://$(bind_ip):8080/readyz" >/dev/null 2>&1; then echo "ready: yes"; else echo "ready: no"; fi ;;
+  *) echo "usage: personai-deploy deploy sha256:<digest> | rollback | status" >&2; exit 64 ;;
+esac

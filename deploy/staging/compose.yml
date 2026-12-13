@@ -1,0 +1,62 @@
+# person.ai orchestrator, Gigacluster staging (one VM on server10, synthetic data only).
+# Installed root-owned at /opt/personai/compose.yml by setup-vm.sh. Secrets come from
+# /etc/personai/staging.env (root, 0600), never from this file or git.
+name: personai
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    env_file: /etc/personai/postgres.env      # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    networks: [backend]                        # no published port
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      retries: 20
+    logging: &logging
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  redis:
+    image: valkey/valkey:8.1
+    restart: unless-stopped
+    # Password from the env file; AOF on so rate-limit buckets survive a restart.
+    command: ["sh", "-c", "exec valkey-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    env_file: /etc/personai/redis.env          # REDIS_PASSWORD
+    volumes: ["redisdata:/data"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      retries: 20
+    logging: *logging
+
+  orchestrator:
+    # Always pinned to an immutable digest by personai-deploy; never a moving tag.
+    image: ghcr.io/lakeholdings/personai-orchestrator@${ORCH_DIGEST:?set by personai-deploy}
+    restart: unless-stopped
+    env_file: /etc/personai/staging.env
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      INSTANCE_ID: staging-1
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [backend]
+    # Only the VM's LAN address, for Nginx Proxy Manager on VM200. Set ORCH_BIND in /opt/personai/.env.
+    ports: ["${ORCH_BIND:?LAN IP}:8080:8080"]
+    stop_grace_period: 40s                     # lets open WebSockets and SSE streams drain
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+
+networks:
+  backend: {}

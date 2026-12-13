@@ -1,8 +1,7 @@
 name: ci
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:   # deploy-staging runs this first on every push to main
 
 permissions:
   contents: read
@@ -31,11 +30,3 @@ jobs:
           TEST_DATABASE_URL: postgres://pai:pai@localhost:5432/pai_test
           TEST_REDIS_URL: redis://localhost:6379/15
       - run: npm audit --omit=dev --audit-level=high
-
-  image:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build the image (not pushed until the GHCR and deploy setup is approved)
-        run: docker build -t personai-orchestrator:${{ github.sha }} .

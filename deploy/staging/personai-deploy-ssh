@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/personai-deploy-ssh (root:root 0755). Forced command for the deploy user's SSH key:
+# whatever the client asks for, only these three shapes are passed on.
+set -euo pipefail
+read -r -a a <<< "${SSH_ORIGINAL_COMMAND:-}"
+case "${a[0]:-}" in
+  deploy)   [[ ${#a[@]} -eq 2 && "${a[1]}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad arguments" >&2; exit 64; }
+            exec sudo -n /usr/local/sbin/personai-deploy deploy "${a[1]}" ;;
+  rollback) [[ ${#a[@]} -eq 1 ]] && exec sudo -n /usr/local/sbin/personai-deploy rollback ;;
+  status)   [[ ${#a[@]} -eq 1 ]] && exec sudo -n /usr/local/sbin/personai-deploy status ;;
+esac
+echo "allowed: deploy sha256:<digest> | rollback | status" >&2; exit 64
