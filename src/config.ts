@@ -26,6 +26,15 @@ const Env = z.object({
   APP_LATEST_VERSION: z.string().default("0.1.0"),
   APP_MIN_SUPPORTED_VERSION: z.string().default("0.1.0"),
   APP_DOWNLOAD_URL: z.string().default("https://person.ai/download/windows"),
+  // Desktop releases (api-contracts §25). The release workflow signs with its own secret, so it
+  // can announce versions and nothing else. Unset = the release endpoints answer 503.
+  INTERNAL_SECRET_RELEASES: z.string().min(32).optional(),
+  // Installers are only offered from here (https, the signed build's bucket).
+  APP_INSTALLER_URL_PREFIX: z.string().url().default("https://f005.backblazeb2.com/file/personai-downloads/desktop/"),
+  // This many computers reporting rolled_back/failed for one version pauses its rollout.
+  ROLLOUT_PAUSE_AFTER_FAILURES: z.coerce.number().int().min(1).default(3),
+  // After a release changes, connected PCs are told to re-read their state at random within this window.
+  RELEASE_BROADCAST_SPREAD_MS: z.coerce.number().int().min(0).default(60_000),
   /** Seconds an AI request waits for the computer's answer. */
   MCP_REPLY_TIMEOUT_S: z.coerce.number().int().positive().default(120),
   /** Requests per minute allowed per key (burst = the same number). */

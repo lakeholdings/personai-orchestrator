@@ -8,6 +8,7 @@ import { internalRoutes } from "./routes/internal.js";
 import { userRoutes } from "./routes/user.js";
 import { relayRoutes } from "./routes/relay.js";
 import { mcpRoutes } from "./mcp/gateway.js";
+import { releaseRoutes } from "./routes/releases.js";
 
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
 export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBaseLogger } = {}): Promise<{ app: FastifyInstance; ctx: Ctx }> {
@@ -58,6 +59,7 @@ export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBa
   await app.register(async (a) => userRoutes(a, full));
   await app.register(async (a) => relayRoutes(a, full));
   await app.register(async (a) => mcpRoutes(a, full));
+  await app.register(async (a) => releaseRoutes(a, full));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;

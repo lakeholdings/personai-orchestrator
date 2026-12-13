@@ -260,8 +260,23 @@ export class RelayHub {
     return true;
   }
 
+  /**
+   * Sends a frame to every connected computer on every copy, each at a random moment within
+   * spreadMs, so thousands of PCs don't all call back at once (used for "a new version is out").
+   */
+  async broadcast(frame: RelayOut, spreadMs = 60_000): Promise<void> {
+    await this.bus.publish(ALL, { kind: "broadcast", frame, spread_ms: spreadMs });
+  }
+
   private async onBus(m: BusMsg): Promise<void> {
     switch (m.kind) {
+      case "broadcast":
+        for (const id of this.locals.keys()) {
+          const delay = m.spread_ms > 0 ? Math.floor(Math.random() * m.spread_ms) : 0;
+          if (delay === 0) this.sendLocal(id, m.frame);
+          else setTimeout(() => this.sendLocal(id, m.frame), delay).unref();
+        }
+        break;
       case "to_device":
         this.sendLocal(m.device_id, m.frame);
         break;

@@ -70,7 +70,15 @@ export interface DeviceState {
   subscription: Subscription;
   keys: KeyRecord[];
   relay: { url: string; mcp_url: string };
-  app: { latest_version: string; min_supported_version: string; download_url: string; release_notes_url: string | null };
+  app: {
+    latest_version: string;
+    min_supported_version: string;
+    download_url: string;
+    release_notes_url: string | null;
+    /** Only for PCs inside the rollout of latest_version (§25). */
+    installer: { url: string; sha256: string; size: number; needs_admin: boolean } | null;
+    required: boolean;
+  };
   notifications: ServerNotification[];
 }
 

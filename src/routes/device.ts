@@ -9,6 +9,7 @@ import {
 import { createKey, keysForDevice, revokeKey } from "../store/keys.js";
 import { notificationsFor } from "../store/notifications.js";
 import { ReplitUnavailable } from "../replit/client.js";
+import { appBlockFor } from "./releases.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -75,12 +76,7 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
       subscription: await subscriptionFor(ctx.db, d.account_id),
       keys: await keysForDevice(ctx.db, d.id),
       relay: { url: ctx.config.RELAY_PUBLIC_URL, mcp_url: ctx.config.MCP_PUBLIC_URL },
-      app: {
-        latest_version: ctx.config.APP_LATEST_VERSION,
-        min_supported_version: ctx.config.APP_MIN_SUPPORTED_VERSION,
-        download_url: ctx.config.APP_DOWNLOAD_URL,
-        release_notes_url: null,
-      },
+      app: await appBlockFor(ctx, d.id),
       notifications: await notificationsFor(ctx.db, d.account_id, d.id),
     };
     return state;

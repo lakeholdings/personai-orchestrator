@@ -153,4 +153,40 @@ create table activity (
 create index activity_device_at on activity(device_id, at);
 `,
   },
+  {
+    id: "002_app_releases",
+    sql: `
+-- Desktop app releases (api-contracts §25). The newest published one is offered to every PC.
+create table app_releases (
+  version text primary key,
+  major int not null, minor int not null, patch int not null,
+  installer_url text not null,
+  sha256 text not null,
+  size bigint not null,
+  needs_admin boolean not null default false,
+  release_notes_url text,
+  min_supported_version text,
+  required boolean not null default false,
+  rollout_percent int not null default 100 check (rollout_percent between 0 and 100),
+  paused boolean not null default false,
+  paused_reason text,
+  published boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- What each PC says happened when it tried an update. Nothing personal.
+create table app_update_reports (
+  id bigserial primary key,
+  device_id text not null references devices(id) on delete cascade,
+  from_version text not null,
+  to_version text not null,
+  result text not null check (result in ('updated','rolled_back','failed')),
+  detail text,
+  at timestamptz not null,
+  received_at timestamptz not null default now()
+);
+create index app_update_reports_to on app_update_reports(to_version, result);
+`,
+  },
 ];

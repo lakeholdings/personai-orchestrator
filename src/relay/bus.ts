@@ -22,7 +22,9 @@ export type BusMsg =
   /** A session ended: fail anything still waiting on it. Sent to every copy. */
   | { kind: "session_closed"; session_id: string; reason: string }
   /** Another copy took over this computer's socket: drop ours. */
-  | { kind: "kick"; device_id: string; new_owner: string };
+  | { kind: "kick"; device_id: string; new_owner: string }
+  /** Send a frame to every connected computer, spread over spread_ms. Sent to every copy. */
+  | { kind: "broadcast"; frame: RelayOut; spread_ms: number };
 
 export const ALL = "*";
 
