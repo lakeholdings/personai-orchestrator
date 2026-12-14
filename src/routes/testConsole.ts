@@ -16,6 +16,7 @@ import { createKey, revokeKey } from "../store/keys.js";
 import { deviceById } from "../store/devices.js";
 import { afterKeyRevoked } from "./device.js";
 import { recent } from "../mcp/recent.js";
+import { grantCredits } from "../agent/store.js";
 import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
@@ -39,6 +40,9 @@ export async function ensureTestAccount(ctx: Ctx): Promise<string> {
       grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 5,
       hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(),
     });
+  }
+  if (ctx.config.TEST_WELCOME_CREDITS > 0) {
+    await grantCredits(ctx.db, TEST_ACCOUNT, ctx.config.TEST_WELCOME_CREDITS, "grant", "test-welcome");
   }
   return TEST_ACCOUNT;
 }

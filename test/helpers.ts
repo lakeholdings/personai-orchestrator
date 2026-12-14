@@ -9,6 +9,8 @@ import { Meter } from "../src/metering/meter.js";
 import { MemoryRateLimiter, type RateLimiter } from "../src/metering/rateLimit.js";
 import { NoReplitClient } from "../src/replit/client.js";
 import { buildApp } from "../src/server.js";
+import type { AgentService } from "../src/agent/runner.js";
+import type { Ctx } from "../src/context.js";
 import { signHeaders } from "../src/util/signing.js";
 import pino from "pino";
 
@@ -32,10 +34,11 @@ export interface Harness {
   base: string;
   wsBase: string;
   config: Config;
+  agent: AgentService;
   close(): Promise<void>;
 }
 
-export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLimiter; env?: Record<string, string>; instance?: string } = {}): Promise<Harness> {
+export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLimiter; env?: Record<string, string>; instance?: string; agent?: (ctx: Ctx) => AgentService } = {}): Promise<Harness> {
   const db = opts.db ?? (await freshDb());
   const config = loadConfig({
     NODE_ENV: "test",
@@ -50,14 +53,14 @@ export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLim
   const hub = new RelayHub(db, bus, config.INSTANCE_ID, log);
   const meter = new Meter(db, log, 500, 50);
   const replit = new NoReplitClient();
-  const { app } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit });
+  const { app, agent } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit }, { agent: opts.agent });
   await hub.start();
   meter.start();
   await app.listen({ port: 0, host: "127.0.0.1" });
   const addr = app.server.address() as { port: number };
   const base = `http://127.0.0.1:${addr.port}`;
   return {
-    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config,
+    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config, agent,
     async close() {
       await app.close();
       await hub.stop();

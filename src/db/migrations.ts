@@ -235,4 +235,51 @@ create table test_saved_connections (
 );
 `,
   },
+  {
+    id: "005_agent",
+    sql: `
+-- Credits: 1 credit = 1 US cent at customer prices. Grants are positive, model use is negative.
+create table credit_ledger (
+  id bigserial primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  credits numeric(14,4) not null,
+  kind text not null,              -- grant | purchase | model_use | refund | adjustment
+  ref text,                        -- task id, grant reason, purchase id
+  cost_usd numeric(14,6),          -- what the model call cost us, for model_use
+  model text,
+  created_at timestamptz not null default now(),
+  unique (account_id, kind, ref)
+);
+create index credit_ledger_account on credit_ledger(account_id, created_at);
+
+-- Tasks the hosted agent runs on a computer.
+create table agent_tasks (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  prompt text not null,
+  status text not null,            -- queued | running | waiting_for_you | done | failed | cancelled
+  plan jsonb,
+  summary text,
+  error text,
+  credits_used numeric(14,4) not null default 0,
+  steps int not null default 0,
+  pc_task_id text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+create index agent_tasks_account on agent_tasks(account_id, created_at desc);
+
+-- What happened, step by step. Never screenshots or what was typed: names, outcomes, notes.
+create table agent_task_events (
+  id bigserial primary key,
+  task_id text not null references agent_tasks(id) on delete cascade,
+  at timestamptz not null default now(),
+  kind text not null,
+  data jsonb not null default '{}'::jsonb
+);
+create index agent_task_events_task on agent_task_events(task_id, id);
+`,
+  },
 ];

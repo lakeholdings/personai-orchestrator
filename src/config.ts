@@ -46,6 +46,23 @@ const Env = z.object({
   /** Browser origins allowed to call the user API with a user token (comma-separated). */
   CORS_ORIGINS: z.string().default("https://person.ai,https://www.person.ai"),
   LOG_LEVEL: z.string().default("info"),
+  // ---- Hosted agent ("the brain"). Each provider is used only if its key is set.
+  ANTHROPIC_API_KEY: z.string().optional(),
+  OPENAI_API_KEY: z.string().optional(),
+  GEMINI_API_KEY: z.string().optional(),
+  /** Override which models play each role: {"actor":[{"provider":"openai","model":"..."}], ...} */
+  AGENT_MODELS_JSON: z.string().optional(),
+  /** Override model prices, US dollars per million tokens: {"model":{"input":1,"output":5}} */
+  AGENT_PRICES_JSON: z.string().optional(),
+  AGENT_MAX_STEPS: z.coerce.number().int().positive().default(40),
+  /** Most credits (US cents at customer prices) one task may use. */
+  AGENT_MAX_CREDITS_PER_TASK: z.coerce.number().positive().default(300),
+  /** Customer price = model cost x this. */
+  CREDIT_MARKUP: z.coerce.number().positive().default(2),
+  /** How long a task waits for the person (sign-in, captcha, admin prompt) before it stops. */
+  AGENT_ASK_TIMEOUT_S: z.coerce.number().int().positive().default(900),
+  /** Credits the test account starts with (test servers only). */
+  TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),
 });
 
 export type Config = z.infer<typeof Env> & { INSTANCE_ID: string };

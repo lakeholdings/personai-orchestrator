@@ -11,9 +11,15 @@ import { mcpRoutes } from "./mcp/gateway.js";
 import { releaseRoutes } from "./routes/releases.js";
 import { testConsoleRoutes } from "./routes/testConsole.js";
 import { oauthRoutes } from "./oauth/routes.js";
+import { taskRoutes } from "./routes/tasks.js";
+import { agentFromConfig } from "./agent/index.js";
+import type { AgentService } from "./agent/runner.js";
 
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
-export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBaseLogger } = {}): Promise<{ app: FastifyInstance; ctx: Ctx }> {
+export async function buildApp(
+  ctx: Omit<Ctx, "log">,
+  opts: { logger?: FastifyBaseLogger; agent?: (ctx: Ctx) => AgentService } = {},
+): Promise<{ app: FastifyInstance; ctx: Ctx; agent: AgentService }> {
   // The logger (main.ts) redacts authorization headers and signatures: secrets never reach logs.
   // Test servers also accept the key inside the MCP address (/mcp/k/<key>) for AI apps that
   // can't send a header. The key moves into the Authorization header before anything else runs.
@@ -76,6 +82,8 @@ export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBa
   await app.register(async (a) => releaseRoutes(a, full));
   await app.register(async (a) => testConsoleRoutes(a, full));
   await app.register(async (a) => oauthRoutes(a, full));
+  const agent = (opts.agent ?? agentFromConfig)(full);
+  await app.register(async (a) => taskRoutes(a, full, agent));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
@@ -83,5 +91,5 @@ export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBa
     reply.code(status).send({ error: status >= 500 ? "internal" : "bad_request", message: status >= 500 ? "Something went wrong." : err.message });
   });
 
-  return { app, ctx: full };
+  return { app, ctx: full, agent };
 }

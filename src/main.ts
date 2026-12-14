@@ -8,6 +8,7 @@ import { Meter } from "./metering/meter.js";
 import { MemoryRateLimiter, RedisRateLimiter, type RateLimiter } from "./metering/rateLimit.js";
 import { HttpReplitClient, NoReplitClient, type ReplitClient } from "./replit/client.js";
 import { buildApp } from "./server.js";
+import { failOrphans } from "./agent/store.js";
 
 const config = loadConfig();
 const log = pino({
@@ -18,6 +19,11 @@ const log = pino({
 const db = await openDb(config.DATABASE_URL);
 const applied = await migrate(db);
 if (applied.length) log.info({ applied }, "database migrated");
+// One copy of the server (no Redis): tasks it was running when it stopped can't continue.
+if (!config.REDIS_URL) {
+  const orphans = await failOrphans(db);
+  if (orphans) log.warn({ orphans }, "marked tasks from before the restart as failed");
+}
 
 let bus: Bus;
 let limiter: RateLimiter;

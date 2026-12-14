@@ -65,6 +65,18 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
   </section>
 
   <section>
+    <h2>Ask person.ai <small id="credits"></small></h2>
+    <p class="hint">The person.ai assistant does a task on your computer: it plans, acts step by step, checks the target before anything is sent, and checks the result. <span id="agentstate"></span></p>
+    <div class="row">
+      <select id="taskdev"></select>
+      <button id="taskrun">Run</button>
+    </div>
+    <textarea id="taskprompt" rows="3" style="margin-top:10px" placeholder="e.g. Open Slack and send 'running 5 min late' in the #design-team channel"></textarea>
+    <div id="taskmsg" class="msg"></div>
+    <div id="tasks"></div>
+  </section>
+
+  <section>
     <h2>3. Connect an AI</h2>
     <p class="hint"><b>Saved connections.</b> Each one is a server address plus a bearer token header for one computer. They stay here, so you can come back and copy them any time. Revoke one to cut it off.</p>
     <div class="row">
@@ -152,6 +164,9 @@ async function loadDevices() {
       "<td><button class='ghost' data-dev='" + esc(x.id) + "'>New connection</button></td></tr>";
   });
   const devs = (d.data && d.data.devices) || [];
+  const curT = $("taskdev").value;
+  $("taskdev").innerHTML = devs.length ? devs.map((x) => "<option value='" + esc(x.id) + "'>" + esc(x.name) + (x.online ? "" : " (offline)") + "</option>").join("") : "<option value=''>No computers yet</option>";
+  if (curT && devs.some((x) => x.id === curT)) $("taskdev").value = curT;
   const cur = $("conndev").value;
   $("conndev").innerHTML = devs.length ? devs.map((x) => "<option value='" + esc(x.id) + "'>" + esc(x.name) + "</option>").join("") : "<option value=''>No computers yet</option>";
   if (cur && devs.some((x) => x.id === cur)) $("conndev").value = cur;
@@ -296,7 +311,59 @@ async function loadCalls() {
   $("callsrefreshed").textContent = "updated " + new Date().toLocaleTimeString();
 }
 
-loadDevices(); loadConns(); loadCalls();
+
+// ---- Ask person.ai (hosted agent)
+const STATUS = { queued: "Starting", running: "Working", waiting_for_you: "Waiting for you", done: "Done", failed: "Stopped", cancelled: "Cancelled" };
+function eventLine(e) {
+  const d = e.data || {};
+  switch (e.kind) {
+    case "started": return "Started";
+    case "connected": return "Connected to the computer (" + d.tools + " tools)";
+    case "plan": return "Plan: " + (d.title || "") + " (" + d.steps + " steps)";
+    case "step": return "Step: " + d.tool + " \u2192 " + d.outcome + (d.ms ? " (" + (d.ms / 1000).toFixed(1) + " s)" : "") + (d.note ? " \u2014 " + d.note : "");
+    case "check": return (d.kind === "final" ? "Final check: " : "Target check (" + (d.target || "") + "): ") + (d.approved ? "\u2705 " : "\u274c ") + (d.reason || "");
+    case "ask": return "Asked you: " + d.message;
+    case "model": return "AI " + d.role + " (" + d.model + "): " + Number(d.credits).toFixed(2) + " credits";
+    case "model_error": return "AI " + d.role + " (" + d.model + ") failed: " + d.error;
+    case "finished": return "Finished: " + d.status + ", " + d.credits + " credits";
+    default: return e.kind;
+  }
+}
+let openTask = null;
+async function loadTasks() {
+  const [t, c, a] = await Promise.all([api("GET", "/v1/tasks?limit=5"), api("GET", "/v1/credits"), api("GET", "/v1/agent")]);
+  if (c.status === 200) $("credits").textContent = c.data.balance + " credits left";
+  if (a.status === 200) $("agentstate").textContent = a.data.ready ? "Models: plan " + (a.data.roles.planner[0] || "?") + ", act " + (a.data.roles.actor[0] || "?") + ", check " + (a.data.roles.checker[0] || "?") + "." : "Not ready: no AI model keys are set on the server yet.";
+  const list = (t.data && t.data.tasks) || [];
+  if (!openTask && list[0]) openTask = list[0].id;
+  let detail = null;
+  if (openTask) { const r = await api("GET", "/v1/tasks/" + openTask); if (r.status === 200) detail = r.data; }
+  $("tasks").innerHTML = list.map((x) => {
+    const live = ["queued", "running", "waiting_for_you"].includes(x.status);
+    let html = "<div class='conn'><div class='top'><div><b>" + esc(x.prompt.slice(0, 90)) + "</b> <small style='color:var(--muted)'>" + esc(STATUS[x.status] || x.status) + ", " + x.steps + " steps, " + x.credits_used.toFixed(2) + " credits, " + esc(ago(x.created_at)) + "</small></div>" +
+      "<div class='row'>" + (live ? "<button class='ghost' data-cancel='" + esc(x.id) + "'>Cancel</button>" : "") + "<button class='ghost' data-open='" + esc(x.id) + "'>" + (openTask === x.id ? "Showing" : "Show steps") + "</button></div></div>";
+    if (x.summary || x.error) html += "<p style='margin:8px 0 0'>" + esc(x.summary || x.error) + "</p>";
+    if (detail && detail.task.id === x.id) html += "<pre>" + esc(detail.events.map((e) => new Date(e.at).toLocaleTimeString() + "  " + eventLine(e)).join("\n")) + "</pre>";
+    return html + "</div>";
+  }).join("");
+  for (const b of document.querySelectorAll("button[data-open]")) b.onclick = () => { openTask = b.dataset.open; loadTasks(); };
+  for (const b of document.querySelectorAll("button[data-cancel]")) b.onclick = async () => { b.disabled = true; await api("POST", "/v1/tasks/" + b.dataset.cancel + "/cancel"); loadTasks(); };
+}
+$("taskrun").onclick = async () => {
+  const prompt = $("taskprompt").value.trim();
+  if (!prompt) return show($("taskmsg"), "Type what you want done.", false);
+  if (!$("taskdev").value) return show($("taskmsg"), "Connect a computer first (step 1).", false);
+  $("taskrun").disabled = true;
+  const r = await api("POST", "/v1/tasks", { device_id: $("taskdev").value, prompt });
+  $("taskrun").disabled = false;
+  if (r.status !== 202) return show($("taskmsg"), (r.data && r.data.message) || "Couldn't start it.", false);
+  openTask = r.data.id; $("taskprompt").value = "";
+  show($("taskmsg"), "Started. Steps show up below as they happen.", true);
+  loadTasks();
+};
+
+loadDevices(); loadConns(); loadCalls(); loadTasks();
+setInterval(loadTasks, 3000);
 setInterval(loadDevices, 5000);
 setInterval(loadCalls, 4000);
 </script>

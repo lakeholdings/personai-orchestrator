@@ -17,11 +17,13 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
     "@electric-sql/pglite": "^0.6.3",
     "@fastify/cors": "^11.4.3",
     "@fastify/websocket": "^11.3.8",
     "fastify": "^5.12.9",
     "ioredis": "^5.11.1",
+    "openai": "^7.74.0",
     "pg": "^8.23.1",
     "pino": "^9.14.0",
     "ws": "^8.23.2",

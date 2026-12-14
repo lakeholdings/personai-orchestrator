@@ -1,0 +1,413 @@
+/**
+ * Runs one task: plan -> act step by step on the computer -> check -> summarize.
+ *
+ * - Every model call is priced and charged to the account in credits as it happens; the task
+ *   stops when the balance or the task's own limit runs out.
+ * - Anything that sends, posts, pays, deletes, publishes or submits is held until a checker model
+ *   confirms the target on a fresh screenshot (the wrong-chat problem).
+ * - "Done" is only accepted after a checker confirms it on a fresh screenshot.
+ * - If a model provider fails, the role moves to the next provider in the router's list.
+ */
+import type { Ctx } from "../context.js";
+import { Computer, imagesOf, textOf } from "./computer.js";
+import { ACTOR_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
+import { costUsd, type Router } from "./router.js";
+import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
+import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
+
+export interface AgentLimits {
+  maxSteps: number;
+  maxCreditsPerTask: number;
+  markup: number;
+  askTimeoutS: number;
+}
+
+export class StopTask extends Error {
+  constructor(readonly status: TaskStatus, message: string) {
+    super(message);
+  }
+}
+
+interface Plan {
+  title?: string;
+  steps?: string[];
+  targets?: { what: string; must_be: string }[];
+  risky_actions?: string[];
+  success_criteria?: string[];
+  question_for_person?: string | null;
+}
+
+const RISKY_WORD = /\b(send|sent|post|pay|payment|purchase|buy|checkout|delete|remove|publish|submit|transfer|enter|return)\b/i;
+const RISKY_TOOL = /(send|email|post|pay|delete|publish|submit)/i;
+const HIDDEN_TOOLS = new Set(["pai_task"]);
+
+/** Pulls the first JSON object out of a model's answer. */
+export function parseJson<T>(text: string): T | null {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** Does this tool call look like it sends, pays, deletes, publishes or submits? */
+export function looksRisky(name: string, args: Record<string, unknown>): boolean {
+  if (RISKY_TOOL.test(name) && !/^(pai_email)$/.test(name)) return true;
+  if (name === "pai_email") return /send/i.test(String(args.op ?? args.action ?? ""));
+  return RISKY_WORD.test(JSON.stringify(args));
+}
+
+const VIRTUAL_TOOLS: ToolDef[] = [
+  {
+    name: "check_before_acting",
+    description:
+      "Call this right before anything that sends, posts, pays, deletes, publishes or submits (including pressing Enter to send). A checker looks at the screen and approves or says what to fix.",
+    input_schema: {
+      type: "object",
+      properties: {
+        action: { type: "string", description: "What you are about to do, e.g. 'press Enter to send the message'." },
+        target: { type: "string", description: "The exact target as shown on screen, e.g. 'Slack channel #design-team'." },
+      },
+      required: ["action", "target"],
+    },
+  },
+  {
+    name: "ask_person",
+    description: "Ask the person for something only they can do or decide (sign-in, captcha, admin prompt, a choice). Waits for them.",
+    input_schema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", enum: ["admin", "login", "captcha", "decision", "other"] },
+        message: { type: "string", description: "One or two sentences for the person." },
+      },
+      required: ["reason", "message"],
+    },
+  },
+  {
+    name: "done",
+    description: "Call when the task is finished. A checker confirms it on screen.",
+    input_schema: {
+      type: "object",
+      properties: { summary: { type: "string", description: "What you did and what the screen shows now." } },
+      required: ["summary"],
+    },
+  },
+];
+
+export class TaskRun {
+  private computer: Computer;
+  private steps = 0;
+  private spent = 0;
+  private approvedUntilStep = -1;
+  private plan: Plan = {};
+  private pcTaskId: string | null = null;
+
+  constructor(
+    private ctx: Ctx,
+    private router: Router,
+    private limits: AgentLimits,
+    private task: TaskRow,
+    private signal: AbortSignal,
+    computer?: Computer,
+  ) {
+    this.computer = computer ?? new Computer(ctx, task.account_id, task.device_id);
+  }
+
+  private event(kind: string, data: Record<string, unknown> = {}) {
+    return addEvent(this.ctx.db, this.task.id, kind, data);
+  }
+
+  private checkAlive() {
+    if (this.signal.aborted) throw new StopTask("cancelled", "Cancelled by the person.");
+  }
+
+  /** Prices a model call, charges it, and stops the task when money runs out. */
+  private async charge(role: Role, choice: ModelChoice, usage: Usage) {
+    const usd = costUsd(choice.model, usage, this.router.prices);
+    const credits = Math.round(usd * this.limits.markup * 100 * 10_000) / 10_000;
+    this.spent += credits;
+    await chargeModelUse(this.ctx.db, { account_id: this.task.account_id, task_id: this.task.id, credits, cost_usd: usd, model: choice.model });
+    await this.event("model", { role, model: choice.model, credits, tokens_in: usage.input + usage.cache_read + usage.cache_write, tokens_out: usage.output });
+    if (this.spent >= this.limits.maxCreditsPerTask) {
+      throw new StopTask("failed", `This task reached its limit of ${this.limits.maxCreditsPerTask} credits.`);
+    }
+  }
+
+  private async ensureCredits() {
+    if ((await creditBalance(this.ctx.db, this.task.account_id)) <= 0) {
+      throw new StopTask("failed", "Out of credits. Add credits to keep going.");
+    }
+  }
+
+  /** One-shot call for a role, trying each provider in turn. */
+  private async once(role: Role, system: string, user: Part[], maxTokens: number): Promise<string> {
+    await this.ensureCredits();
+    const errors: string[] = [];
+    for (const { choice, provider } of this.router.choices(role)) {
+      this.checkAlive();
+      try {
+        const r = await provider.once(choice, system, user, maxTokens, this.signal);
+        await this.charge(role, choice, r.usage);
+        if (r.refused) {
+          errors.push(`${choice.model}: declined`);
+          continue;
+        }
+        return r.text;
+      } catch (e) {
+        if (e instanceof StopTask) throw e;
+        this.checkAlive();
+        errors.push(`${choice.model}: ${(e as Error).message}`);
+        await this.event("model_error", { role, model: choice.model, error: (e as Error).message.slice(0, 300) });
+      }
+    }
+    throw new StopTask("failed", `No AI model could do the ${role} step (${errors.join("; ").slice(0, 300)}).`);
+  }
+
+  private async screenshot(): Promise<Part[]> {
+    const tool = this.computer.tools.find((t) => t.name === "ghost_screenshot") ?? this.computer.tools.find((t) => /screenshot/i.test(t.name));
+    if (!tool) return [{ type: "text", text: "(no screenshot tool on this computer)" }];
+    const r = await this.computer.call(tool.name, {});
+    return r.parts;
+  }
+
+  private async pcTask(args: Record<string, unknown>) {
+    if (!this.computer.tools.some((t) => t.name === "pai_task")) return null;
+    const r = await this.computer.call("pai_task", args);
+    return parseJson<Record<string, unknown>>(textOf(r.parts));
+  }
+
+  async run(): Promise<void> {
+    let status: TaskStatus = "failed";
+    let error: string | null = null;
+    let actorSummary = "";
+    try {
+      await updateTask(this.ctx.db, this.task.id, { status: "running" });
+      await this.event("started", {});
+      await this.computer.open();
+      await this.event("connected", { tools: this.computer.tools.length });
+
+      // ---- plan
+      const screen = await this.screenshot();
+      const planText = await this.once("planner", PLANNER_SYSTEM, [
+        { type: "text", text: `Task from the person: ${this.task.prompt}` },
+        { type: "text", text: `How this computer works (its briefing):\n${this.computer.instructions || "(none)"}` },
+        { type: "text", text: `Tools: ${this.computer.tools.map((t) => t.name).join(", ")}` },
+        { type: "text", text: "The screen now:" },
+        ...imagesOf(screen),
+      ], 4000);
+      this.plan = parseJson<Plan>(planText) ?? { title: this.task.prompt.slice(0, 60), steps: [planText.slice(0, 2000)] };
+      await updateTask(this.ctx.db, this.task.id, { plan: this.plan });
+      await this.event("plan", { title: this.plan.title, steps: this.plan.steps?.length ?? 0 });
+      if (this.plan.question_for_person) {
+        throw new StopTask("waiting_for_you", this.plan.question_for_person);
+      }
+
+      const started = await this.pcTask({ op: "start", title: this.plan.title ?? this.task.prompt.slice(0, 60), plan: (this.plan.steps ?? []).join("\n") });
+      this.pcTaskId = (started?.task_id as string | undefined) ?? null;
+      if (this.pcTaskId) await updateTask(this.ctx.db, this.task.id, { pc_task_id: this.pcTaskId });
+
+      // ---- act
+      actorSummary = await this.act(screen);
+      status = "done";
+    } catch (e) {
+      if (e instanceof StopTask) {
+        status = e.status;
+        error = e.message;
+      } else {
+        status = "failed";
+        error = (e as Error).message;
+        this.ctx.log.warn({ task: this.task.id, err: (e as Error).message }, "agent task failed");
+      }
+    }
+
+    if (this.pcTaskId) {
+      await this.pcTask({ op: "finish", outcome: status === "done" ? "done" : "failed", summary: (actorSummary || error || "").slice(0, 500) }).catch(() => null);
+    }
+    await this.computer.close();
+
+    // ---- summary for the person (cheap model; skipped if there's no money left)
+    let summary = status === "done" ? actorSummary : error ?? "";
+    try {
+      if (!this.signal.aborted && (await creditBalance(this.ctx.db, this.task.account_id)) > 0 && this.spent < this.limits.maxCreditsPerTask) {
+        summary = await this.once("summarizer", SUMMARY_SYSTEM, [
+          { type: "text", text: `Task: ${this.task.prompt}\nOutcome: ${status}\nAssistant's notes: ${actorSummary || "(none)"}\nProblem: ${error ?? "(none)"}` },
+        ], 600);
+      }
+    } catch {
+      /* keep the plain summary */
+    }
+    await updateTask(this.ctx.db, this.task.id, { status, error, summary: summary.trim(), steps: this.steps, finished: status !== "waiting_for_you" });
+    await this.event("finished", { status, credits: Math.round(this.spent * 100) / 100 });
+  }
+
+  /** The actor loop. Returns the actor's summary once the checker agrees it's done. */
+  private async act(firstScreen: Part[]): Promise<string> {
+    const tools = [...this.computer.tools.filter((t) => !HIDDEN_TOOLS.has(t.name)), ...VIRTUAL_TOOLS];
+    const system = `${ACTOR_SYSTEM}\n\nHow this computer works (its briefing):\n${this.computer.instructions || "(none)"}`;
+    const choices = this.router.choices("actor");
+    let ci = 0;
+    let session: ActorSession | null = null;
+    let notes: string[] = [];
+    const opening = (): Part[] => [
+      { type: "text", text: `The task, from the person: ${this.task.prompt}` },
+      { type: "text", text: `The plan:\n${JSON.stringify(this.plan, null, 1)}` },
+      ...(notes.length ? [{ type: "text" as const, text: `Progress so far (from an earlier attempt):\n${notes.slice(-15).join("\n")}` }] : []),
+      { type: "text", text: "The screen now:" },
+      ...imagesOf(firstScreen),
+    ];
+
+    let pending: { results?: ToolResult[]; user?: Part[] } = { user: opening() };
+    for (;;) {
+      this.checkAlive();
+      if (this.steps >= this.limits.maxSteps) throw new StopTask("failed", `Stopped after ${this.limits.maxSteps} steps without finishing.`);
+      await this.ensureCredits();
+
+      // Next model turn, moving to the next provider if this one fails.
+      let turn: ActorTurn | null = null;
+      while (!turn) {
+        const c = choices[ci];
+        if (!c) throw new StopTask("failed", "No AI model could continue the task.");
+        session ??= c.provider.actor(c.choice, system, tools, this.signal);
+        try {
+          turn = await session.next(pending);
+          await this.charge("actor", c.choice, turn.usage);
+          if (turn.refused) {
+            await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
+            turn = null;
+            throw new Error("declined");
+          }
+        } catch (e) {
+          if (e instanceof StopTask) throw e;
+          this.checkAlive();
+          await this.event("model_error", { role: "actor", model: c.choice.model, error: (e as Error).message.slice(0, 300) });
+          ci += 1;
+          session = null;
+          firstScreen = await this.screenshot();
+          pending = { user: opening() };
+        }
+      }
+
+      if (turn.calls.length === 0) {
+        pending = { user: [{ type: "text", text: "Keep going with the tools. Call done when the task is finished, or ask_person if you're stuck." }] };
+        this.steps += 1;
+        continue;
+      }
+
+      const results: ToolResult[] = [];
+      for (const call of turn.calls) {
+        this.checkAlive();
+        this.steps += 1;
+        const res = await this.handle(call.name, call.args);
+        if ("finished" in res) return res.finished;
+        results.push({ id: call.id, parts: res.parts, is_error: res.is_error });
+        notes.push(`${this.steps}. ${call.name}${res.is_error ? " (failed)" : ""}: ${textOf(res.parts).slice(0, 120)}`);
+      }
+      await updateTask(this.ctx.db, this.task.id, { steps: this.steps });
+      pending = { results };
+    }
+  }
+
+  private async handle(name: string, args: Record<string, unknown>): Promise<{ parts: Part[]; is_error: boolean } | { finished: string }> {
+    const started = Date.now();
+    if (name === "check_before_acting") {
+      const screen = await this.screenshot();
+      const verdictText = await this.once("checker", TARGET_CHECK_SYSTEM, [
+        { type: "text", text: `Task: ${this.task.prompt}\nPlan targets: ${JSON.stringify(this.plan.targets ?? [])}\nAbout to: ${String(args.action ?? "")}\nTarget as the assistant sees it: ${String(args.target ?? "")}` },
+        { type: "text", text: "Screenshot taken just now:" },
+        ...imagesOf(screen),
+      ], 1500);
+      const v = parseJson<{ approve?: boolean; reason?: string; fix?: string | null }>(verdictText) ?? { approve: false, reason: "The checker's answer couldn't be read." };
+      await this.event("check", { kind: "target", action: String(args.action ?? "").slice(0, 120), target: String(args.target ?? "").slice(0, 120), approved: Boolean(v.approve), reason: v.reason ?? "" });
+      if (v.approve) {
+        this.approvedUntilStep = this.steps + 2;
+        return { parts: [{ type: "text", text: `Approved: ${v.reason ?? ""} Go ahead with exactly that action now.` }], is_error: false };
+      }
+      return { parts: [{ type: "text", text: `Not approved: ${v.reason ?? ""}${v.fix ? ` Fix: ${v.fix}` : ""}` }, ...imagesOf(screen)], is_error: true };
+    }
+
+    if (name === "ask_person") {
+      const message = String(args.message ?? "The assistant needs you.");
+      const asked = await this.pcTask({ op: "ask", reason: String(args.reason ?? "other"), message });
+      await this.event("ask", { reason: String(args.reason ?? "other"), message: message.slice(0, 300) });
+      if (!asked) throw new StopTask("waiting_for_you", message);
+      await updateTask(this.ctx.db, this.task.id, { status: "waiting_for_you" });
+      const deadline = Date.now() + this.limits.askTimeoutS * 1000;
+      while (Date.now() < deadline) {
+        this.checkAlive();
+        const w = await this.pcTask({ op: "wait", timeout_s: Math.min(300, Math.ceil((deadline - Date.now()) / 1000)) });
+        const state = String(w?.state ?? (w?.task as { state?: string } | undefined)?.state ?? "");
+        if (state && state !== "waiting_for_you") {
+          await updateTask(this.ctx.db, this.task.id, { status: "running" });
+          return { parts: [{ type: "text", text: "The person is done. Take a screenshot and carry on." }], is_error: false };
+        }
+      }
+      throw new StopTask("waiting_for_you", `Waiting for you: ${message}`);
+    }
+
+    if (name === "done") {
+      const summary = String(args.summary ?? "");
+      const screen = await this.screenshot();
+      const verdictText = await this.once("checker", FINAL_CHECK_SYSTEM, [
+        { type: "text", text: `Task: ${this.task.prompt}\nSuccess criteria: ${JSON.stringify(this.plan.success_criteria ?? [])}\nAssistant's summary: ${summary}` },
+        { type: "text", text: "Screenshot taken just now:" },
+        ...imagesOf(screen),
+      ], 1500);
+      const v = parseJson<{ done?: boolean; reason?: string; next?: string | null }>(verdictText) ?? { done: false, reason: "The checker's answer couldn't be read." };
+      await this.event("check", { kind: "final", approved: Boolean(v.done), reason: v.reason ?? "" });
+      if (v.done) return { finished: summary };
+      return { parts: [{ type: "text", text: `Not done yet: ${v.reason ?? ""}${v.next ? ` Still needed: ${v.next}` : ""}` }, ...imagesOf(screen)], is_error: true };
+    }
+
+    // A real tool on the computer. Risky ones need a fresh approval from the checker.
+    if (looksRisky(name, args) && this.steps > this.approvedUntilStep) {
+      await this.event("step", { tool: name, outcome: "held_for_check" });
+      return {
+        parts: [{ type: "text", text: "Held: this looks like it sends, posts, pays, deletes, publishes or submits. Call check_before_acting with the action and the exact target first." }],
+        is_error: true,
+      };
+    }
+    const r = await this.computer.call(name, args);
+    if (looksRisky(name, args)) this.approvedUntilStep = -1;
+    await this.event("step", { tool: name, outcome: r.is_error ? "error" : "ok", ms: Date.now() - started, note: r.is_error ? textOf(r.parts).slice(0, 200) : undefined });
+    if (this.pcTaskId) await this.pcTask({ op: "checkpoint", step: `${this.steps}: ${name}` }).catch(() => null);
+    return r;
+  }
+}
+
+/** Starts and tracks running tasks on this server copy. */
+export class AgentService {
+  private running = new Map<string, AbortController>();
+
+  constructor(
+    private ctx: Ctx,
+    readonly router: Router,
+    private limits: AgentLimits,
+    private makeComputer?: (task: TaskRow) => Computer,
+  ) {}
+
+  start(task: TaskRow): Promise<void> {
+    const ac = new AbortController();
+    this.running.set(task.id, ac);
+    const run = new TaskRun(this.ctx, this.router, this.limits, task, ac.signal, this.makeComputer?.(task));
+    return run
+      .run()
+      .catch((e) => this.ctx.log.error({ task: task.id, err: (e as Error).message }, "agent crashed"))
+      .finally(() => this.running.delete(task.id));
+  }
+
+  cancel(taskId: string): boolean {
+    const ac = this.running.get(taskId);
+    if (!ac) return false;
+    ac.abort();
+    return true;
+  }
+
+  isRunning(taskId: string) {
+    return this.running.has(taskId);
+  }
+}
+
+export type { Provider };
