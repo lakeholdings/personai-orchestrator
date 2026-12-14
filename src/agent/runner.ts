@@ -146,12 +146,12 @@ export class TaskRun {
   }
 
   /** Prices a model call, charges it, and stops the task when money runs out. */
-  private async charge(role: Role, choice: ModelChoice, usage: Usage) {
+  private async charge(role: Role, choice: ModelChoice, usage: Usage, ms?: number) {
     const usd = this.router.cost(choice, usage);
     const credits = Math.round(usd * this.limits.markup * 100 * 10_000) / 10_000;
     this.spent += credits;
     await chargeModelUse(this.ctx.db, { account_id: this.task.account_id, task_id: this.task.id, credits, cost_usd: usd, model: choice.model });
-    await this.event("model", { role, model: choice.model, credits, tokens_in: usage.input + usage.cache_read + usage.cache_write, tokens_out: usage.output });
+    await this.event("model", { role, model: choice.model, credits, tokens_in: usage.input + usage.cache_read + usage.cache_write, tokens_out: usage.output, ...(ms !== undefined ? { ms } : {}) });
     if (this.spent >= this.limits.maxCreditsPerTask) {
       throw new StopTask("failed", `This task reached its limit of ${this.limits.maxCreditsPerTask} credits.`);
     }
@@ -170,8 +170,9 @@ export class TaskRun {
     for (const { choice, provider } of this.router.choices(role)) {
       this.checkAlive();
       try {
+        const t = Date.now();
         const r = await provider.once(choice, system, user, maxTokens, this.signal);
-        await this.charge(role, choice, r.usage);
+        await this.charge(role, choice, r.usage, Date.now() - t);
         await this.noteServed(role, choice, r.served);
         if (r.refused) {
           errors.push(`${choice.model}: declined`);
@@ -230,27 +231,32 @@ export class TaskRun {
       await this.event("connected", { tools: this.computer.tools.length });
 
       // ---- easy or hard? (cheap, text only; anything unclear counts as hard)
-      this.difficulty = await this.classify();
-
-      // ---- plan
-      const screen = await this.screenshot();
-      const planText = await this.once("planner", PLANNER_SYSTEM, [
-        { type: "text", text: `Task from the person: ${this.task.prompt}` },
-        { type: "text", text: `How this computer works (its briefing):\n${this.computer.instructions || "(none)"}` },
-        { type: "text", text: `Tools: ${this.computer.tools.map((t) => t.name).join(", ")}` },
-        { type: "text", text: "The screen now:" },
-        ...imagesOf(screen),
-      ], 4000);
+      // ---- rate, look and plan at the same time (the rating doesn't change the plan)
+      const t0 = Date.now();
+      const [difficulty, { screen, planText }, started] = await Promise.all([
+        this.classify(),
+        (async () => {
+          const screen = await this.screenshot();
+          const planText = await this.once("planner", PLANNER_SYSTEM, [
+            { type: "text", text: `Task from the person: ${this.task.prompt}` },
+            { type: "text", text: `How this computer works (its briefing):\n${this.computer.instructions || "(none)"}` },
+            { type: "text", text: `Tools: ${this.computer.tools.map((t) => t.name).join(", ")}` },
+            { type: "text", text: "The screen now:" },
+            ...imagesOf(screen),
+          ], 4000);
+          return { screen, planText };
+        })(),
+        this.pcTask({ op: "start", title: this.task.prompt.slice(0, 60) }),
+      ]);
+      this.difficulty = difficulty;
       this.plan = parseJson<Plan>(planText) ?? { title: this.task.prompt.slice(0, 60), steps: [planText.slice(0, 2000)] };
       await updateTask(this.ctx.db, this.task.id, { plan: this.plan });
-      await this.event("plan", { title: this.plan.title, steps: this.plan.steps?.length ?? 0 });
+      await this.event("plan", { title: this.plan.title, steps: this.plan.steps?.length ?? 0, ms: Date.now() - t0 });
+      this.pcTaskId = (started?.task_id as string | undefined) ?? null;
+      if (this.pcTaskId) await updateTask(this.ctx.db, this.task.id, { pc_task_id: this.pcTaskId });
       if (this.plan.question_for_person) {
         throw new StopTask("waiting_for_you", this.plan.question_for_person);
       }
-
-      const started = await this.pcTask({ op: "start", title: this.plan.title ?? this.task.prompt.slice(0, 60), plan: (this.plan.steps ?? []).join("\n") });
-      this.pcTaskId = (started?.task_id as string | undefined) ?? null;
-      if (this.pcTaskId) await updateTask(this.ctx.db, this.task.id, { pc_task_id: this.pcTaskId });
 
       // ---- act
       actorSummary = await this.act(screen);
@@ -331,8 +337,9 @@ export class TaskRun {
         session ??= c.provider.actor(c.choice, system, tools, this.signal);
         sessionBytes += picBytes([...(pending.user ?? []), ...(pending.results ?? []).flatMap((r) => r.parts)]);
         try {
+          const t = Date.now();
           turn = await session.next(pending);
-          await this.charge(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.usage);
+          await this.charge(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.usage, Date.now() - t);
           await this.noteServed(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.served);
           if (turn.refused) {
             await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
@@ -415,7 +422,7 @@ export class TaskRun {
         ...imagesOf(screen),
       ], 1500);
       const v = parseJson<{ approve?: boolean; reason?: string; fix?: string | null }>(verdictText) ?? { approve: false, reason: "The checker's answer couldn't be read." };
-      await this.event("check", { kind: "target", action: String(args.action ?? "").slice(0, 120), target: String(args.target ?? "").slice(0, 120), approved: Boolean(v.approve), reason: v.reason ?? "" });
+      await this.event("check", { ms: Date.now() - started, kind: "target", action: String(args.action ?? "").slice(0, 120), target: String(args.target ?? "").slice(0, 120), approved: Boolean(v.approve), reason: v.reason ?? "" });
       if (v.approve) {
         this.approvedUntilStep = this.steps + 2;
         return { parts: [{ type: "text", text: `Approved: ${v.reason ?? ""} Go ahead with exactly that action now.` }], is_error: false };
@@ -453,7 +460,7 @@ export class TaskRun {
         ...imagesOf(screen),
       ], 1500);
       const v = parseJson<{ done?: boolean; reason?: string; next?: string | null }>(verdictText) ?? { done: false, reason: "The checker's answer couldn't be read." };
-      await this.event("check", { kind: "final", approved: Boolean(v.done), reason: v.reason ?? "" });
+      await this.event("check", { ms: Date.now() - started, kind: "final", approved: Boolean(v.done), reason: v.reason ?? "" });
       if (v.done) return { finished: summary };
       this.checkerRejected = true;
       return { parts: [{ type: "text", text: `Not done yet: ${v.reason ?? ""}${v.next ? ` Still needed: ${v.next}` : ""}` }, ...imagesOf(screen)], is_error: true };
@@ -470,7 +477,8 @@ export class TaskRun {
     const r = await this.computer.call(name, args);
     if (looksRisky(name, args)) this.approvedUntilStep = -1;
     await this.event("step", { tool: name, outcome: r.is_error ? "error" : "ok", ms: Date.now() - started, note: r.is_error ? textOf(r.parts).slice(0, 200) : undefined });
-    if (this.pcTaskId) await this.pcTask({ op: "checkpoint", step: `${this.steps}: ${name}` }).catch(() => null);
+    // Recorded on the computer in the background: the next step doesn't wait for it.
+    if (this.pcTaskId) void this.pcTask({ op: "checkpoint", step: `${this.steps}: ${name}` }).catch(() => null);
     return r;
   }
 }

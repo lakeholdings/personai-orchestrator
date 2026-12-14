@@ -332,9 +332,10 @@ function eventLine(e) {
     case "recap": return "Started a fresh conversation (it got long)";
     case "plan": return "Plan: " + (d.title || "") + " (" + d.steps + " steps)";
     case "step": return "Step: " + d.tool + " \u2192 " + d.outcome + (d.ms ? " (" + (d.ms / 1000).toFixed(1) + " s)" : "") + (d.note ? " \u2014 " + d.note : "");
-    case "check": return (d.kind === "final" ? "Final check: " : "Target check (" + (d.target || "") + "): ") + (d.approved ? "\u2705 " : "\u274c ") + (d.reason || "");
+    case "check": return (d.kind === "final" ? "Final check: " : "Target check (" + (d.target || "") + "): ") + (d.approved ? "\u2705 " : "\u274c ") + (d.reason || "") + (d.ms ? " (" + (d.ms / 1000).toFixed(1) + " s)" : "");
     case "ask": return "Asked you: " + d.message;
-    case "model": return "AI " + d.role + " (" + d.model + "): " + Number(d.credits).toFixed(2) + " credits";
+    case "model": return "AI " + d.role + " (" + d.model + "): " + Number(d.credits).toFixed(2) + " credits" + (d.ms ? ", " + (d.ms / 1000).toFixed(1) + " s" : "");
+    case "model_swapped": return "Provider swapped " + d.asked + " for " + d.served;
     case "model_error": return "AI " + d.role + " (" + d.model + ") failed: " + d.error;
     case "finished": return "Finished: " + d.status + ", " + d.credits + " credits";
     default: return e.kind;

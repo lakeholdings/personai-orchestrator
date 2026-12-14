@@ -23,11 +23,11 @@ export const DEFAULT_ROUTES: Record<Role, ModelChoice[]> = {
   ],
   // Plans once per task: the strongest models, medium effort.
   planner: [
-    { provider: CI, model: "claude-opus-5.5", effort: "medium" },
-    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
-    { provider: CI, model: "claude-opus-4.8", effort: "medium" },
-    { provider: CI, model: "gpt-5.6-sol", effort: "medium" },
-    { provider: "anthropic", model: "claude-opus-5-5", effort: "medium" },
+    { provider: CI, model: "claude-opus-5.5", effort: "low" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "low" },
+    { provider: CI, model: "claude-opus-4.8", effort: "low" },
+    { provider: CI, model: "gpt-5.6-sol", effort: "low" },
+    { provider: "anthropic", model: "claude-opus-5-5", effort: "low" },
   ],
   // Acts on easy tasks: cheap models that can see screenshots (about a tenth of Sonnet's price).
   // Two failed steps or a checker rejection moves the task up to "actor".
@@ -39,19 +39,19 @@ export const DEFAULT_ROUTES: Record<Role, ModelChoice[]> = {
   ],
   // Acts on hard tasks, and takes over easy ones that stall: a mid-price model that sees.
   actor: [
-    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
-    { provider: CI, model: "claude-sonnet-5", effort: "medium" },
-    { provider: CI, model: "gemini-3.8-flash", effort: "medium" },
-    { provider: CI, model: "gpt-5.6-terra", effort: "medium" },
-    { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "low" },
+    { provider: CI, model: "claude-sonnet-5", effort: "low" },
+    { provider: CI, model: "gemini-3.8-flash", effort: "low" },
+    { provider: CI, model: "gpt-5.6-terra", effort: "low" },
+    { provider: "anthropic", model: "claude-sonnet-5-5", effort: "low" },
   ],
   // Confirms the target before anything is sent, and that the task really got done.
   checker: [
-    { provider: CI, model: "claude-opus-5.5", effort: "medium" },
-    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
-    { provider: CI, model: "claude-opus-4.8", effort: "medium" },
-    { provider: CI, model: "gpt-5.6-sol", effort: "medium" },
-    { provider: "anthropic", model: "claude-opus-5-5", effort: "medium" },
+    { provider: CI, model: "claude-opus-5.5", effort: "low" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "low" },
+    { provider: CI, model: "claude-opus-4.8", effort: "low" },
+    { provider: CI, model: "gpt-5.6-sol", effort: "low" },
+    { provider: "anthropic", model: "claude-opus-5-5", effort: "low" },
   ],
   // Writes the short note for the person: the cheapest models.
   summarizer: [
