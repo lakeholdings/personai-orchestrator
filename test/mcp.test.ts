@@ -120,6 +120,20 @@ describe("MCP gateway", () => {
     expect(seen.slice(0, 3)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
   });
 
+  it("keeps one session for apps that don't send the session id back", async () => {
+    pc.answer = (_s, msg) => ({ jsonrpc: "2.0", id: msg.id, result: { ok: msg.method } });
+    const first = await mcp(h, key, init);
+    await pc.next("mcp_open");
+    const a = await mcp(h, key, { jsonrpc: "2.0", id: 21, method: "tools/list" });
+    const b = await mcp(h, key, { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "ghost_screenshot", arguments: {} } }, undefined, "application/json");
+    expect(a.session).toBe(first.session);
+    expect(b.session).toBe(first.session);
+    expect(b.body.result).toEqual({ ok: "tools/call" });
+    // No second session was opened on the computer.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(pc.frames.filter((f) => f.type === "mcp_open" && !f.__taken)).toHaveLength(0);
+  });
+
   it("fails waiting requests with -32001 when the computer closes the session", async () => {
     pc.answer = (_s, msg) => (msg.method === "initialize" ? { jsonrpc: "2.0", id: msg.id, result: {} } : null);
     const s = (await mcp(h, key, init)).session!;

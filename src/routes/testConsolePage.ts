@@ -313,7 +313,7 @@ async function loadCalls() {
   const ms = (n) => n < 1000 ? n + " ms" : (n / 1000).toFixed(1) + " s";
   $("calls").innerHTML = list.length ? list.map((c) =>
     "<tr><td><small>" + esc(new Date(c.at).toLocaleTimeString()) + "</small></td><td>" + esc(c.key_name) + "<br><small style='color:var(--muted)'>" + esc(c.client || "") + "</small></td>" +
-    "<td><code>" + esc(c.method) + "</code></td><td>" + esc(c.outcome || c.status || "") + (c.reason ? "<br><small style='color:var(--bad)'>" + esc(c.reason) + "</small>" : "") + "</td>" +
+    "<td><code>" + esc(c.method) + "</code>" + (c.session && c.session !== "existing" ? "<br><small style='color:var(--muted)'>" + esc(c.session) + " session</small>" : "") + "</td><td>" + esc(c.outcome || c.status || "") + (c.reason ? "<br><small style='color:var(--bad)'>" + esc(c.reason) + "</small>" : "") + "</td>" +
     "<td" + (c.ms > 10000 ? " style='color:var(--bad)'" : "") + ">" + ms(c.ms) + "</td><td>" + kb(c.bytes_out) + "</td></tr>").join("")
     : "<tr><td colspan='6'>No calls yet.</td></tr>";
   $("callsrefreshed").textContent = "updated " + new Date().toLocaleTimeString();

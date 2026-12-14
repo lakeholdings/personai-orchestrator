@@ -14,6 +14,8 @@ export interface RecentCall {
   sse?: boolean;
   /** Why it failed: the computer's refusal code (busy, unreachable, ...) or the error. */
   reason?: string | null;
+  /** existing = the app sent its session id; implicit = it didn't, so its last one was used; new; restored. */
+  session?: string;
 }
 
 const MAX = 200;

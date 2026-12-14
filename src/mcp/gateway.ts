@@ -61,13 +61,15 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
       recent.add({
         key_id: key.key_id, method: rpc.method === "tools/call" ? `tools/call ${String(rpc.params?.name ?? "")}` : String(rpc.method ?? "?"),
         outcome: e.outcome ?? null, ms: e.duration_ms ?? Date.now() - started, bytes_out: e.bytes_out ?? 0, client: session?.client_name ?? clientName,
-        sse: useSseFlag, reason: extra?.reason ?? null,
+        sse: useSseFlag, reason: extra?.reason ?? null, session: sessionKind,
       });
     };
     let useSseFlag = false;
+    let sessionKind: string = "new";
 
     // ---- which session
     let session: SessionInfo | null = null;
+    let sessionRestored = false;
     const sidHeader = req.headers["mcp-session-id"];
     if (typeof sidHeader === "string" && !isInit) {
       session = await ctx.hub.getSession(sidHeader);
@@ -86,6 +88,7 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
           const restored = await restoreSession(ctx, req, key, sidHeader, clientName);
           if (!restored) return reply.code(404).send(rpcError(rpc.id, -32001, "Session not found. Start a new session with initialize."));
           session = restored;
+          sessionRestored = true;
           recent.add({ key_id: key.key_id, method: "session_restored", status: 200, ms: Date.now() - started, client: clientName });
         }
       }
@@ -103,6 +106,19 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
         return reply.header("mcp-session-id", session?.session_id ?? (typeof sidHeader === "string" ? sidHeader : "ses_offline")).send(offline);
       }
       return reply.code(503).send("computer is offline");
+    }
+
+    // Some AI apps don't send Mcp-Session-Id back. Opening a new session on the computer for each
+    // of their calls is slow and loses its window anchor, so a call without the header (other than
+    // initialize) continues the key's latest live session.
+    let sessKind: "existing" | "implicit" | "new" = session ? "existing" : "new";
+    if (!session && !isInit && typeof sidHeader !== "string") {
+      const last = lastSessionByKey.get(key.key_id);
+      const s = last ? await ctx.hub.getSession(last) : null;
+      if (s && s.key_id === key.key_id) {
+        session = s;
+        sessKind = "implicit";
+      }
     }
 
     // ---- open a new session
@@ -125,6 +141,9 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
       void ctx.db.query("update api_keys set last_used_at = now() where id = $1", [key.key_id]).catch(() => {});
     }
     reply.header("mcp-session-id", session.session_id);
+    lastSessionByKey.set(key.key_id, session.session_id);
+    if (lastSessionByKey.size > 20_000) lastSessionByKey.delete(lastSessionByKey.keys().next().value!);
+    sessionKind = sessionRestored ? "restored" : sessKind;
 
     // ---- notifications and responses: fire and forget
     if (!isRequest) {
@@ -157,6 +176,9 @@ async function restoreSession(ctx: Ctx, req: FastifyRequest, key: KeyAuth, sessi
   await ctx.hub.notify(s, { jsonrpc: "2.0", method: "notifications/initialized" });
   return s;
 }
+
+/** The latest session each key used (this server copy), for apps that don't send Mcp-Session-Id. */
+const lastSessionByKey = new Map<string, string>();
 
 /** 401 challenge that points AI apps at the sign-in metadata (MCP authorization, RFC 9728). */
 const challenge = (ctx: Ctx) =>
