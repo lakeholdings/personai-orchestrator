@@ -12,6 +12,8 @@ import { releaseRoutes } from "./routes/releases.js";
 import { testConsoleRoutes } from "./routes/testConsole.js";
 import { oauthRoutes } from "./oauth/routes.js";
 import { taskRoutes } from "./routes/tasks.js";
+import { adminDiagRoutes } from "./routes/adminDiag.js";
+import { approvalRoutes } from "./routes/approvals.js";
 import { agentFromConfig } from "./agent/index.js";
 import type { AgentService } from "./agent/runner.js";
 
@@ -80,10 +82,12 @@ export async function buildApp(
   await app.register(async (a) => relayRoutes(a, full));
   await app.register(async (a) => mcpRoutes(a, full));
   await app.register(async (a) => releaseRoutes(a, full));
-  await app.register(async (a) => testConsoleRoutes(a, full));
   await app.register(async (a) => oauthRoutes(a, full));
   const agent = (opts.agent ?? agentFromConfig)(full);
   await app.register(async (a) => taskRoutes(a, full, agent));
+  await app.register(async (a) => testConsoleRoutes(a, full, agent));
+  await app.register(async (a) => adminDiagRoutes(a, full, agent));
+  await app.register(async (a) => approvalRoutes(a, full));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;

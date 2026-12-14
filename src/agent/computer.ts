@@ -47,7 +47,7 @@ export class Computer {
     this.session = { session_id: newId("ses", 20), device_id: this.deviceId, key_id: key.id, account_id: this.accountId, client_name: AGENT_CLIENT };
     // A brand-new key may need a moment to reach the computer (it re-reads its state).
     let lastErr = "";
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       await this.ctx.hub.openSession(this.session, { name: AGENT_CLIENT, version: "1", ip: null, user_agent: null }, key.sha256);
       const init = await this.rpc("initialize", {
         protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: AGENT_CLIENT, version: "1" },
@@ -63,7 +63,7 @@ export class Computer {
         return;
       }
       lastErr = init.error?.message ?? "unknown";
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 2000));
     }
     throw new Error(`The computer didn't accept the assistant's connection: ${lastErr}`);
   }

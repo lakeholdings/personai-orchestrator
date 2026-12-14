@@ -64,6 +64,12 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
     <p class="hint" id="diag" style="margin-top:12px"></p>
   </section>
 
+  <section id="approvals">
+    <h2>Waiting for your OK <small id="aprcount"></small></h2>
+    <p class="hint">Before an AI pays, sends, deletes, publishes or submits (or needs admin rights), your computer asks you here. Nothing happens until you answer.</p>
+    <div id="aprs"><p class="hint">Nothing waiting.</p></div>
+  </section>
+
   <section>
     <h2>Ask person.ai <small id="credits"></small></h2>
     <p class="hint">The person.ai assistant does a task on your computer: it plans, acts step by step, checks the target before anything is sent, and checks the result. <span id="agentstate"></span></p>
@@ -74,6 +80,8 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
     <textarea id="taskprompt" rows="3" style="margin-top:10px" placeholder="e.g. Open Slack and send 'running 5 min late' in the #design-team channel"></textarea>
     <div id="taskmsg" class="msg"></div>
     <div id="tasks"></div>
+    <p class="hint" style="margin-top:14px"><button class="ghost" id="agentcheck">Check AI models</button> sends each model a tiny test (not charged) and shows which work.</p>
+    <pre id="agentcheckout" style="display:none"></pre>
   </section>
 
   <section>
@@ -305,7 +313,7 @@ async function loadCalls() {
   const ms = (n) => n < 1000 ? n + " ms" : (n / 1000).toFixed(1) + " s";
   $("calls").innerHTML = list.length ? list.map((c) =>
     "<tr><td><small>" + esc(new Date(c.at).toLocaleTimeString()) + "</small></td><td>" + esc(c.key_name) + "<br><small style='color:var(--muted)'>" + esc(c.client || "") + "</small></td>" +
-    "<td><code>" + esc(c.method) + "</code></td><td>" + esc(c.outcome || c.status || "") + "</td>" +
+    "<td><code>" + esc(c.method) + "</code></td><td>" + esc(c.outcome || c.status || "") + (c.reason ? "<br><small style='color:var(--bad)'>" + esc(c.reason) + "</small>" : "") + "</td>" +
     "<td" + (c.ms > 10000 ? " style='color:var(--bad)'" : "") + ">" + ms(c.ms) + "</td><td>" + kb(c.bytes_out) + "</td></tr>").join("")
     : "<tr><td colspan='6'>No calls yet.</td></tr>";
   $("callsrefreshed").textContent = "updated " + new Date().toLocaleTimeString();
@@ -352,6 +360,17 @@ async function loadTasks() {
   for (const b of document.querySelectorAll("button[data-open]")) b.onclick = () => { openTask = b.dataset.open; loadTasks(); };
   for (const b of document.querySelectorAll("button[data-cancel]")) b.onclick = async () => { b.disabled = true; await api("POST", "/v1/tasks/" + b.dataset.cancel + "/cancel"); loadTasks(); };
 }
+$("agentcheck").onclick = async () => {
+  $("agentcheck").disabled = true; $("agentcheckout").style.display = "block"; $("agentcheckout").textContent = "Checking (up to a minute)...";
+  const r = await fetch("/test/api/agent-check", { method: "POST" }).then((x) => x.json()).catch((e) => ({ error: String(e) }));
+  $("agentcheck").disabled = false;
+  if (!r.checks) { $("agentcheckout").textContent = JSON.stringify(r, null, 1); return; }
+  const l = r.list || {};
+  $("agentcheckout").textContent = "CheaperInference model list: " + (l.configured === false ? "no key set" : (l.models || 0) + " models" + (l.error ? " (error: " + l.error + ")" : "")) + "\n\n" +
+    r.checks.map((c) => (c.ok ? "OK   " : "FAIL ") + c.role.padEnd(11) + c.model.padEnd(22) + (c.ms / 1000).toFixed(1) + " s  " + (c.ok ? (c.sample || "") : c.error)).join("\n") +
+    (l.sample && l.sample.length ? "\n\nModels it lists: " + l.sample.join(", ") : "");
+};
+
 $("taskrun").onclick = async () => {
   const prompt = $("taskprompt").value.trim();
   if (!prompt) return show($("taskmsg"), "Type what you want done.", false);
@@ -365,7 +384,31 @@ $("taskrun").onclick = async () => {
   loadTasks();
 };
 
-loadDevices(); loadConns(); loadCalls(); loadTasks();
+// ---- approvals ("are you sure?" and admin actions)
+let aprSeen = "";
+async function loadApprovals() {
+  const r = await api("GET", "/v1/approvals");
+  const list = (r.data && r.data.approvals) || [];
+  $("aprcount").textContent = list.length ? list.length + " waiting" : "";
+  const sig = list.map((a) => a.id).join(",");
+  if (sig === aprSeen) return;
+  aprSeen = sig;
+  $("aprs").innerHTML = list.length ? list.map((a) =>
+    "<div class='conn'><div class='top'><div><b>" + esc(a.title) + "</b><br><small style='color:var(--muted)'>" + esc(a.client) + " on " + esc(a.device_name) +
+    (a.category ? ", " + esc(a.category) : "") + (a.window ? " in " + esc(a.window) : "") + ", expires " + esc(new Date(a.expires_at * 1000).toLocaleTimeString()) + "</small></div>" +
+    "<div class='row'><button data-apr='" + esc(a.id) + "' data-d='approve'>Approve</button><button class='ghost' data-apr='" + esc(a.id) + "' data-d='deny'>Deny</button></div></div>" +
+    (a.command ? "<pre>" + esc(a.command) + "</pre>" : "") + (a.prompt_text ? "<pre>" + esc(a.prompt_text) + "</pre>" : "") +
+    (a.image ? "<img style='max-width:100%;margin-top:10px;border-radius:8px;border:1px solid var(--line)' src='data:" + esc(a.image.mime) + ";base64," + esc(a.image.base64) + "'>" : "") +
+    "</div>").join("") : "<p class='hint'>Nothing waiting.</p>";
+  for (const b of document.querySelectorAll("button[data-apr]")) b.onclick = async () => {
+    for (const x of document.querySelectorAll("button[data-apr='" + b.dataset.apr + "']")) x.disabled = true;
+    await api("POST", "/v1/approvals/" + encodeURIComponent(b.dataset.apr) + "/decide", { decision: b.dataset.d });
+    aprSeen = ""; loadApprovals();
+  };
+}
+
+loadDevices(); loadConns(); loadCalls(); loadTasks(); loadApprovals();
+setInterval(loadApprovals, 2000);
 setInterval(loadTasks, 3000);
 setInterval(loadDevices, 5000);
 setInterval(loadCalls, 4000);

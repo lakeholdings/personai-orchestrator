@@ -12,6 +12,8 @@ export interface RecentCall {
   bytes_out?: number;
   client?: string;
   sse?: boolean;
+  /** Why it failed: the computer's refusal code (busy, unreachable, ...) or the error. */
+  reason?: string | null;
 }
 
 const MAX = 200;

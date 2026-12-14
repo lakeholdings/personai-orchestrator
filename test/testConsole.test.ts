@@ -54,6 +54,12 @@ describe("test console (local test server only)", () => {
     expect(dead.status).toBe(401);
   });
 
+  it("checks the AI models from the test page", async () => {
+    const r = await (await fetch(`${h.base}/test/api/agent-check`, { method: "POST" })).json();
+    expect(r.list).toEqual({ configured: false });
+    expect(r.checks).toEqual([]);
+  });
+
   it("in the cloud, asks for the console password", async () => {
     const pw = "correct-horse-battery-staple-42";
     const cloud = await startHarness({ env: { TEST_MODE: "1", TEST_CONSOLE_PASSWORD: pw } });

@@ -17,6 +17,8 @@ import { deviceById } from "../store/devices.js";
 import { afterKeyRevoked } from "./device.js";
 import { recent } from "../mcp/recent.js";
 import { grantCredits } from "../agent/store.js";
+import type { AgentService } from "../agent/runner.js";
+import { checkModels } from "../agent/selfTest.js";
 import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
@@ -75,7 +77,7 @@ export function consoleAuth(config: Ctx["config"]) {
   return { allowed, passwordOk, needsPassword: !!pw, COOKIE, cookieValue };
 }
 
-export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
+export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx, agent?: AgentService) {
   if (!ctx.config.TEST_MODE) return;
 
   const pw = ctx.config.TEST_CONSOLE_PASSWORD;
@@ -186,6 +188,14 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
     const names = new Map(r.rows.map((k) => [k.id, k.name]));
     const calls = recent.forKeys(new Set(names.keys())).map((c) => ({ ...c, key_name: names.get(c.key_id) ?? c.key_id }));
     return reply.header("cache-control", "no-store").send({ calls });
+  });
+
+  /** Sends every role's first models a tiny test request and reports what works. */
+  app.post("/test/api/agent-check", { preHandler: apiGuard }, async (req, reply) => {
+    if (!agent) return reply.code(503).send({ error: "no_agent" });
+    const limited = await ctx.limiter.take(`agentcheck:${req.ip}`, 6);
+    if (limited) return reply.code(429).send({ error: "rate_limited", message: "Wait a minute before checking again." });
+    return reply.header("cache-control", "no-store").send(await checkModels(agent.router));
   });
 
   /** Why a computer is offline: when it last fetched its state and tried the relay. */

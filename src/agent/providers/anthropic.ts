@@ -44,28 +44,46 @@ export class AnthropicProvider implements Provider {
     this.client = client ?? new Anthropic({ apiKey, maxRetries: 2, timeout: 5 * 60_000, ...(opts.baseURL ? { baseURL: opts.baseURL } : {}) });
   }
 
-  private create(choice: ModelChoice, body: { system: string; messages: Msg[]; tools?: Anthropic.Beta.BetaTool[]; max_tokens: number }, signal?: AbortSignal) {
-    return this.client.beta.messages.create(
-      {
-        model: choice.model,
-        max_tokens: body.max_tokens,
-        system: body.system,
-        messages: body.messages,
-        ...(body.tools?.length ? { tools: body.tools } : {}),
-        cache_control: { type: "ephemeral" },
-        output_config: { effort: choice.effort ?? "medium" },
-        // Server-side fallbacks exist for these models only (Haiku has none).
-        ...(this.opts.serverFallbacks && FALLBACK_MODELS.test(choice.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : {}),
-        ...this.opts.extraBody,
-      } as Anthropic.Beta.MessageCreateParamsNonStreaming,
-      { signal },
-    );
+  /** Models that refused our optional settings once: sent without them from then on. */
+  private plain = new Set<string>();
+
+  private async create(choice: ModelChoice, body: { system: string; messages: Msg[]; tools?: Anthropic.Beta.BetaTool[]; max_tokens: number }, signal?: AbortSignal) {
+    const send = (extras: boolean) =>
+      this.client.beta.messages.create(
+        {
+          model: choice.model,
+          max_tokens: body.max_tokens,
+          system: body.system,
+          messages: body.messages,
+          ...(body.tools?.length ? { tools: body.tools } : {}),
+          ...(extras
+            ? {
+                cache_control: { type: "ephemeral" },
+                output_config: { effort: choice.effort ?? "medium" },
+                // Server-side fallbacks exist for these models only (Haiku has none).
+                ...(this.opts.serverFallbacks && FALLBACK_MODELS.test(choice.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : {}),
+              }
+            : {}),
+          ...this.opts.extraBody,
+        } as Anthropic.Beta.MessageCreateParamsNonStreaming,
+        { signal },
+      );
+    if (this.plain.has(choice.model)) return send(false);
+    try {
+      return await send(true);
+    } catch (e) {
+      // A compatible endpoint (or an older model) may not take caching/effort settings: retry plain.
+      if ((e as { status?: number }).status !== 400) throw e;
+      const r = await send(false);
+      this.plain.add(choice.model);
+      return r;
+    }
   }
 
   async once(choice: ModelChoice, system: string, user: Part[], maxTokens: number, signal?: AbortSignal) {
     const r = await this.create(choice, { system, messages: [{ role: "user", content: toBlocks(user) }], max_tokens: maxTokens }, signal);
     const text = r.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
-    return { text, usage: usageOf(r.usage), refused: r.stop_reason === "refusal" };
+    return { text, usage: usageOf(r.usage), refused: r.stop_reason === "refusal", served: r.model };
   }
 
   actor(choice: ModelChoice, system: string, tools: ToolDef[], signal?: AbortSignal): ActorSession {
@@ -97,7 +115,7 @@ export class AnthropicProvider implements Provider {
           b.type === "tool_use" ? [{ id: b.id, name: b.name, args: (b.input ?? {}) as Record<string, unknown> }] : [],
         );
         const text = r.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
-        return { text, calls, usage: usageOf(r.usage), ended: calls.length === 0, refused: r.stop_reason === "refusal" };
+        return { text, calls, usage: usageOf(r.usage), ended: calls.length === 0, refused: r.stop_reason === "refusal", served: r.model };
       },
     };
   }

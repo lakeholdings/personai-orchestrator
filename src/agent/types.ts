@@ -50,6 +50,8 @@ export interface ActorTurn {
   /** The model stopped without asking for a tool (it should have called `done`). */
   ended: boolean;
   refused?: boolean;
+  /** The model that actually answered, if the provider says (a router may swap models). */
+  served?: string;
 }
 
 /** A multi-turn, tool-using conversation on one model. History is append-only. */
@@ -62,7 +64,7 @@ export interface ActorSession {
 export interface Provider {
   readonly name: ProviderName;
   /** One request, no tools: planner, checker, summarizer. */
-  once(choice: ModelChoice, system: string, user: Part[], maxTokens: number, signal?: AbortSignal): Promise<{ text: string; usage: Usage; refused?: boolean }>;
+  once(choice: ModelChoice, system: string, user: Part[], maxTokens: number, signal?: AbortSignal): Promise<{ text: string; usage: Usage; refused?: boolean; served?: string }>;
   actor(choice: ModelChoice, system: string, tools: ToolDef[], signal?: AbortSignal): ActorSession;
 }
 

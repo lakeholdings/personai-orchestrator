@@ -56,12 +56,12 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     const isInit = rpc.method === "initialize";
     const clientName = String((rpc.params?.clientInfo as { name?: unknown } | undefined)?.name ?? "unknown").slice(0, 100);
     const bytesIn = req.rawBody ? Buffer.byteLength(req.rawBody) : 0;
-    const usage = (e: Partial<UsageEvent>) => {
+    const usage = (e: Partial<UsageEvent>, extra?: { reason?: string | null }) => {
       ctx.meter.record({ account_id: key.account_id, device_id: key.device_id, key_id: key.key_id, kind: "mcp_request", ...e });
       recent.add({
         key_id: key.key_id, method: rpc.method === "tools/call" ? `tools/call ${String(rpc.params?.name ?? "")}` : String(rpc.method ?? "?"),
         outcome: e.outcome ?? null, ms: e.duration_ms ?? Date.now() - started, bytes_out: e.bytes_out ?? 0, client: session?.client_name ?? clientName,
-        sse: useSseFlag,
+        sse: useSseFlag, reason: extra?.reason ?? null,
       });
     };
     let useSseFlag = false;
@@ -190,20 +190,38 @@ function outcomeOf(payload: unknown): UsageEvent["outcome"] {
   return "ok";
 }
 
+/**
+ * Why a call failed, for diagnostics: the refusal code the computer puts in its message
+ * ("(reason: busy)") or the JSON-RPC error message. Never the screen contents or arguments.
+ */
+export function failureReason(r: Awaited<ReturnType<Ctx["hub"]["request"]>>): string | null {
+  if (r.kind === "timeout") return "timeout";
+  if (r.kind === "closed") return `closed: ${r.reason}`;
+  const p = r.payload as { error?: { message?: string; code?: number }; result?: { isError?: boolean; content?: { type: string; text?: string }[] } } | null;
+  if (p?.error) return `rpc ${p.error.code ?? ""} ${String(p.error.message ?? "").slice(0, 160)}`.trim();
+  if (!p?.result?.isError) return null;
+  const text = (p.result.content ?? []).flatMap((c) => (c.type === "text" && c.text ? [c.text] : [])).join(" ");
+  const code = /\(reason: ([a-z0-9_]+)\)/i.exec(text)?.[1];
+  if (code) return code;
+  // person.ai's own refusals start with "person.ai:"; keep their first sentence only.
+  const own = /^person\.ai: ([^.\n]{0,160})/.exec(text)?.[1];
+  return own ? own : "tool error";
+}
+
 function meterReply(
   rpc: Rpc, r: Awaited<ReturnType<Ctx["hub"]["request"]>>, started: number, bytesIn: number, bytesOut: number,
-  usage: (e: Partial<UsageEvent>) => void,
+  usage: (e: Partial<UsageEvent>, extra?: { reason?: string | null }) => void,
 ) {
   const outcome: UsageEvent["outcome"] = r.kind === "reply" ? outcomeOf(r.payload) : r.kind === "timeout" ? "timeout" : "closed";
   usage({
     kind: rpc.method === "tools/call" ? "tool_call" : "mcp_request",
     tool: toolName(rpc), outcome, bytes_in: bytesIn, bytes_out: bytesOut, duration_ms: Date.now() - started,
-  });
+  }, { reason: failureReason(r) });
 }
 
 function finish(
   reply: FastifyReply, rpc: Rpc, r: Awaited<ReturnType<Ctx["hub"]["request"]>>, started: number, bytesIn: number,
-  usage: (e: Partial<UsageEvent>) => void,
+  usage: (e: Partial<UsageEvent>, extra?: { reason?: string | null }) => void,
 ) {
   if (r.kind === "reply") {
     const body = JSON.stringify(r.payload);
@@ -219,7 +237,7 @@ function finish(
 /** Answers over SSE with heartbeats, so long tool calls survive proxies that cut idle HTTP. */
 async function streamReply(
   ctx: Ctx, req: FastifyRequest, reply: FastifyReply, session: SessionInfo, rpc: Rpc, started: number, bytesIn: number,
-  usage: (e: Partial<UsageEvent>) => void,
+  usage: (e: Partial<UsageEvent>, extra?: { reason?: string | null }) => void,
 ) {
   reply.hijack();
   const res = reply.raw;

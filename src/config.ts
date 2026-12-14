@@ -46,6 +46,10 @@ const Env = z.object({
   /** Browser origins allowed to call the user API with a user token (comma-separated). */
   CORS_ORIGINS: z.string().default("https://person.ai,https://www.person.ai"),
   LOG_LEVEL: z.string().default("info"),
+  /** Bearer token for GET /admin/diagnostics (builders only). Unset = the endpoint doesn't exist. */
+  ADMIN_DIAG_TOKEN: z.string().min(32).optional(),
+  /** Ed25519 private key (base64, 32-byte seed or PKCS8 DER) that signs owners' approval decisions. */
+  APPROVALS_PRIVATE_KEY: z.string().optional(),
   // ---- Hosted agent ("the brain"). Each provider is used only if its key is set.
   /** CheaperInference key (ci_live_...): the first choice for every role. */
   CHEAP_INFERENCE: z.string().optional(),

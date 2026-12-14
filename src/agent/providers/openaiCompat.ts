@@ -36,24 +36,37 @@ export class OpenAICompatProvider implements Provider {
     this.client = client ?? new OpenAI({ apiKey, maxRetries: 2, timeout: 5 * 60_000, ...(baseURL ? { baseURL } : {}) });
   }
 
-  private create(choice: ModelChoice, messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[] | undefined, maxTokens: number, signal?: AbortSignal) {
-    return this.client.chat.completions.create(
-      {
-        model: choice.model,
-        messages,
-        max_completion_tokens: maxTokens,
-        reasoning_effort: effortOf(choice),
-        ...(tools?.length ? { tools } : {}),
-        ...this.opts.extraBody,
-      } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-      { signal },
-    );
+  /** Models that refused reasoning_effort once: sent without it from then on. */
+  private plain = new Set<string>();
+
+  private async create(choice: ModelChoice, messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[] | undefined, maxTokens: number, signal?: AbortSignal) {
+    const send = (extras: boolean) =>
+      this.client.chat.completions.create(
+        {
+          model: choice.model,
+          messages,
+          max_completion_tokens: maxTokens,
+          ...(extras ? { reasoning_effort: effortOf(choice) } : {}),
+          ...(tools?.length ? { tools } : {}),
+          ...this.opts.extraBody,
+        } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+        { signal },
+      );
+    if (this.plain.has(choice.model)) return send(false);
+    try {
+      return await send(true);
+    } catch (e) {
+      if ((e as { status?: number }).status !== 400) throw e;
+      const r = await send(false);
+      this.plain.add(choice.model);
+      return r;
+    }
   }
 
   async once(choice: ModelChoice, system: string, user: Part[], maxTokens: number, signal?: AbortSignal) {
     const r = await this.create(choice, [{ role: "system", content: system }, { role: "user", content: userParts(user) }], undefined, maxTokens, signal);
     const m = r.choices[0]?.message;
-    return { text: m?.content ?? "", usage: usageOf(r.usage), refused: Boolean(m?.refusal) };
+    return { text: m?.content ?? "", usage: usageOf(r.usage), refused: Boolean(m?.refusal), served: r.model };
   }
 
   actor(choice: ModelChoice, system: string, tools: ToolDef[], signal?: AbortSignal): ActorSession {
@@ -88,7 +101,7 @@ export class OpenAICompatProvider implements Provider {
           try { args = JSON.parse(c.function.arguments || "{}"); } catch { args = { _unparsed: c.function.arguments }; }
           return [{ id: c.id, name: c.function.name, args }];
         });
-        return { text: m?.content ?? "", calls, usage: usageOf(r.usage), ended: calls.length === 0, refused: Boolean(m?.refusal) };
+        return { text: m?.content ?? "", calls, usage: usageOf(r.usage), ended: calls.length === 0, refused: Boolean(m?.refusal), served: r.model };
       },
     };
   }

@@ -31,6 +31,8 @@ export class CheapInferenceProvider implements Provider {
   private models: Map<string, CiModelInfo> | null = null;
   private fetchedAt = 0;
   private loading: Promise<void> | null = null;
+  /** Why the last model-list read failed, for the test page. */
+  lastListError: string | null = null;
 
   constructor(
     private apiKey: string,
@@ -71,7 +73,13 @@ export class CheapInferenceProvider implements Provider {
         if (map.size) {
           this.models = map;
           this.fetchedAt = Date.now();
+          this.lastListError = null;
+        } else {
+          this.lastListError = "the model list was empty";
         }
+      } catch (e) {
+        this.lastListError = (e as Error).message;
+        throw e;
       } finally {
         this.loading = null;
       }

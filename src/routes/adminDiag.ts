@@ -1,0 +1,75 @@
+/**
+ * Diagnostics for the people building person.ai: recent MCP calls (with refusal reasons),
+ * relay connections, hosted-agent tasks and their steps, model errors and pending approvals.
+ * `GET /admin/diagnostics` with `Authorization: Bearer <ADMIN_DIAG_TOKEN>`. Off unless the
+ * token is set. Names, timings, sizes and reasons only: never screenshots, arguments or keys.
+ */
+import type { FastifyInstance } from "fastify";
+import { bearer, type Ctx } from "../context.js";
+import { diag } from "../diag.js";
+import { recent } from "../mcp/recent.js";
+import { safeEqualHex, sha256Hex } from "../util/crypto.js";
+import type { AgentService } from "../agent/runner.js";
+import { CheapInferenceProvider } from "../agent/providers/cheapInference.js";
+import { eventsFor, toWireTask, type TaskRow } from "../agent/store.js";
+
+const startedAt = new Date();
+
+export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: AgentService) {
+  const token = ctx.config.ADMIN_DIAG_TOKEN;
+  if (!token) return;
+  const want = sha256Hex(token);
+
+  app.get<{ Querystring: { tasks?: string; calls?: string } }>("/admin/diagnostics", async (req, reply) => {
+    const limited = await ctx.limiter.take(`admindiag:${req.ip}`, 60);
+    if (limited) return reply.code(429).send({ error: "rate_limited" });
+    const given = bearer(req.headers.authorization);
+    if (!given || !safeEqualHex(sha256Hex(given), want)) return reply.code(401).send({ error: "unauthorized" });
+
+    const nTasks = Math.min(30, Number(req.query.tasks ?? 8) || 8);
+    const nCalls = Math.min(200, Number(req.query.calls ?? 120) || 120);
+
+    const keys = await ctx.db.query<{ id: string; name: string; device_id: string }>(`select id, name, device_id from api_keys`);
+    const keyInfo = new Map(keys.rows.map((k) => [k.id, k]));
+    const devices = await ctx.db.query<{ id: string; name: string; app_version: string | null; last_seen_at: Date | null }>(
+      `select id, name, app_version, last_seen_at from devices order by last_seen_at desc nulls last limit 20`,
+    );
+    const tasks = (await ctx.db.query<TaskRow>(`select * from agent_tasks order by created_at desc limit $1`, [nTasks])).rows;
+    const ci = agent?.router.providers.cheapinference;
+
+    return reply.header("cache-control", "no-store").send({
+      server: {
+        instance: ctx.hub.instance,
+        started_at: startedAt.toISOString(),
+        commit: process.env.RENDER_GIT_COMMIT ?? null,
+        computers_connected: ctx.hub.connectedCount,
+        now: new Date().toISOString(),
+      },
+      devices: await Promise.all(
+        devices.rows.map(async (d) => ({
+          id: d.id, name: d.name, app_version: d.app_version, last_seen_at: d.last_seen_at?.toISOString() ?? null,
+          online: await ctx.hub.isOnline(d.id),
+        })),
+      ),
+      relay: diag.snapshot(),
+      mcp_calls: recent.forKeys(null, nCalls).map((c) => ({
+        ...c, key_name: keyInfo.get(c.key_id)?.name ?? null, device_id: keyInfo.get(c.key_id)?.device_id ?? null,
+      })),
+      agent: agent
+        ? {
+            ready: agent.router.ready,
+            models: Object.fromEntries(
+              (["classifier", "planner", "actor_easy", "actor", "checker", "summarizer"] as const).map((r) => [r, agent.router.choices(r).map((c) => `${c.choice.provider}:${c.choice.model}`)]),
+            ),
+            cheapinference: ci instanceof CheapInferenceProvider ? { models: ci.modelIds.length, list_error: ci.lastListError } : null,
+          }
+        : null,
+      tasks: await Promise.all(tasks.map(async (t) => ({ ...toWireTask(t), events: (await eventsFor(ctx.db, t.id)).slice(-150) }))),
+      approvals: (
+        await ctx.db.query<{ id: string; kind: string; category: string | null; state: string; created_at: Date; client: string | null }>(
+          `select id, kind, category, state, created_at, client from approvals order by created_at desc limit 20`,
+        ).catch(() => ({ rows: [] }))
+      ).rows,
+    });
+  });
+}

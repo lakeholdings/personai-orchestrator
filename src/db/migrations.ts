@@ -282,4 +282,36 @@ create table agent_task_events (
 create index agent_task_events_task on agent_task_events(task_id, id);
 `,
   },
+  {
+    id: "006_approvals",
+    sql: `
+-- The owner's yes/no before admin actions and "are you sure?" actions (api-contracts.md §8).
+-- The picture is dropped once decided or expired.
+create table approvals (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  kind text not null,
+  nonce text not null,
+  action_sha256 text not null,
+  title text not null,
+  command text,
+  prompt_text text,
+  category text,
+  target text,
+  win text,
+  image text,
+  image_mime text,
+  key_id text not null,
+  client text not null,
+  task_id text,
+  expires_at bigint not null,
+  state text not null,
+  decision jsonb,
+  created_at timestamptz not null default now(),
+  decided_at timestamptz
+);
+create index approvals_account on approvals(account_id, state, created_at desc);
+`,
+  },
 ];

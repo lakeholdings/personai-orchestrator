@@ -43,6 +43,13 @@ const RISKY_WORD = /\b(send|sent|post|pay|payment|purchase|buy|checkout|delete|r
 const RISKY_TOOL = /(send|email|post|pay|delete|publish|submit)/i;
 const HIDDEN_TOOLS = new Set(["pai_task"]);
 
+/** An API error with its status and the provider's own message, short. */
+export function errText(e: unknown): string {
+  const err = e as Error & { status?: number; error?: unknown };
+  const detail = err.error ? ` ${JSON.stringify(err.error).slice(0, 240)}` : "";
+  return `${err.status ? `${err.status} ` : ""}${err.message ?? String(e)}${detail}`.slice(0, 400);
+}
+
 /** Pulls the first JSON object out of a model's answer. */
 export function parseJson<T>(text: string): T | null {
   const start = text.indexOf("{");
@@ -130,6 +137,14 @@ export class TaskRun {
     if (this.signal.aborted) throw new StopTask("cancelled", "Cancelled by the person.");
   }
 
+  /** Notes when the provider answered with a different model than asked (e.g. a cheaper-model router). */
+  private async noteServed(role: Role, choice: ModelChoice, served?: string) {
+    if (!served) return;
+    const norm = (m: string) => m.toLowerCase().replace(/[._]/g, "-").replace(/-\d{8}$/, "");
+    if (norm(served).startsWith(norm(choice.model))) return;
+    await this.event("model_swapped", { role, asked: choice.model, served: served.slice(0, 80) });
+  }
+
   /** Prices a model call, charges it, and stops the task when money runs out. */
   private async charge(role: Role, choice: ModelChoice, usage: Usage) {
     const usd = this.router.cost(choice, usage);
@@ -157,6 +172,7 @@ export class TaskRun {
       try {
         const r = await provider.once(choice, system, user, maxTokens, this.signal);
         await this.charge(role, choice, r.usage);
+        await this.noteServed(role, choice, r.served);
         if (r.refused) {
           errors.push(`${choice.model}: declined`);
           continue;
@@ -165,8 +181,8 @@ export class TaskRun {
       } catch (e) {
         if (e instanceof StopTask) throw e;
         this.checkAlive();
-        errors.push(`${choice.model}: ${(e as Error).message}`);
-        await this.event("model_error", { role, model: choice.model, error: (e as Error).message.slice(0, 300) });
+        errors.push(`${choice.model}: ${errText(e)}`);
+        await this.event("model_error", { role, model: choice.model, error: errText(e) });
       }
     }
     throw new StopTask("failed", `No AI model could do the ${role} step (${errors.join("; ").slice(0, 300)}).`);
@@ -277,6 +293,7 @@ export class TaskRun {
     let tier: "easy" | "hard" = this.difficulty;
     let choices = this.router.choices(tier === "easy" ? "actor_easy" : "actor");
     let ci = 0;
+    const freshRetries = new Map<number, boolean>();
     let session: ActorSession | null = null;
     let notes: string[] = [];
     const opening = (): Part[] => [
@@ -316,6 +333,7 @@ export class TaskRun {
         try {
           turn = await session.next(pending);
           await this.charge(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.usage);
+          await this.noteServed(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.served);
           if (turn.refused) {
             await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
             turn = null;
@@ -324,8 +342,16 @@ export class TaskRun {
         } catch (e) {
           if (e instanceof StopTask) throw e;
           this.checkAlive();
-          await this.event("model_error", { role: "actor", model: c.choice.model, error: (e as Error).message.slice(0, 300) });
-          ci += 1;
+          await this.event("model_error", { role: "actor", model: c.choice.model, error: errText(e) });
+          // A conversation the provider mangled (trimmed or collapsed history) gets one fresh start
+          // on the same model; a second failure moves to the next model.
+          const status = (e as { status?: number }).status;
+          if (status === 400 && freshRetries.get(ci) !== true && (session as unknown) !== null) {
+            freshRetries.set(ci, true);
+            await this.event("recap", { reason: "the model rejected the conversation" });
+          } else {
+            ci += 1;
+          }
           session = null;
           firstScreen = await this.screenshot();
           pending = { user: opening() };

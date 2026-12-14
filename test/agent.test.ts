@@ -120,7 +120,9 @@ beforeEach(async () => {
   };
 });
 
+let topUps = 0;
 async function runTask(prompt: string) {
+  if ((await creditBalance(h.db, "acct_agent")) > 0) await grantCredits(h.db, "acct_agent", 200, "grant", `top-up-${topUps++}`);
   const r = await json(h, "POST", "/v1/tasks", { device_id: deviceId, prompt }, user);
   expect(r.status).toBe(202);
   const id = r.body.id as string;
@@ -140,6 +142,7 @@ describe("hosted agent", () => {
 
   it("plans, holds a send until the checker confirms the right chat, then finishes and charges credits", async () => {
     await grantCredits(h.db, "acct_agent", 500, "grant", "welcome");
+    const before = (await creditBalance(h.db, "acct_agent")) + 200; // runTask tops up 200
     const t = await runTask("Send 'running late' in the #design-team Slack channel");
     expect(t.task.status).toBe("done");
     expect(t.task.summary).toBe("I sent your note in #design-team.");
@@ -160,8 +163,8 @@ describe("hosted agent", () => {
     expect(t.events.find((e) => e.kind === "classified")?.data.difficulty).toBe("hard");
     expect(models.filter((e) => e.data.role === "actor").every((e) => e.data.model === "claude-sonnet-5.5")).toBe(true);
     const balance = await creditBalance(h.db, "acct_agent");
-    expect(balance).toBeLessThan(500);
-    expect(t.task.credits_used).toBeCloseTo(500 - balance, 2);
+    expect(balance).toBeLessThan(before);
+    expect(t.task.credits_used).toBeCloseTo(before - balance, 2);
     expect((await json(h, "GET", "/v1/credits", undefined, user)).body.balance).toBeCloseTo(balance, 1);
   });
 
@@ -222,7 +225,25 @@ describe("hosted agent", () => {
     expect(restarts.length).toBeGreaterThan(0);
   });
 
+  it("starts over once on the same model when the provider rejects the conversation (400)", async () => {
+    anthropic.actorModels = [];
+    let failed = false;
+    anthropic.script = (turn, input) => {
+      if (turn === 2 && !failed) {
+        failed = true;
+        return Object.assign(new Error("messages: tool_result without tool_use"), { status: 400 });
+      }
+      return slackScript(turn, input);
+    };
+    const t = await runTask("Send 'running late' in the #design-team Slack channel");
+    anthropic.script = slackScript;
+    expect(t.task.status).toBe("done");
+    expect(t.events.some((e) => e.kind === "recap" && e.data.reason === "the model rejected the conversation")).toBe(true);
+    expect(new Set(anthropic.actorModels)).toEqual(new Set(["claude-sonnet-5.5"]));
+  });
+
   it("one task per computer, and cancel stops it", async () => {
+    await grantCredits(h.db, "acct_agent", 200, "grant", "top-up-cancel");
     anthropic.script = (turn) => (turn < 50 ? call(`s${turn}`, "ghost_screenshot") : new Error("x"));
     const r = await json(h, "POST", "/v1/tasks", { device_id: deviceId, prompt: "keep looking" }, user);
     expect(r.status).toBe(202);
@@ -310,5 +331,20 @@ describe("agent helpers", () => {
     expect(r.cost({ provider: "cheapinference", model: "claude-sonnet-5.5" }, { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 })).toBeCloseTo(7.8, 5);
     // A model it doesn't price is charged at list price (never under).
     expect(r.cost({ provider: "cheapinference", model: "gpt-5.6-luna" }, { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0 })).toBeCloseTo(0.2, 5);
+  });
+
+  it("retries without optional settings when a compatible endpoint refuses them", async () => {
+    const sent: any[] = [];
+    const fake = { beta: { messages: { create: async (b: any) => {
+      sent.push(b);
+      if (b.output_config) throw Object.assign(new Error("unknown field output_config"), { status: 400 });
+      return { content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } };
+    } } } };
+    const p = new AnthropicProvider("k", fake as any, { serverFallbacks: false, extraBody: { zdr: true } });
+    const c = { provider: "cheapinference" as const, model: "claude-sonnet-5.5" };
+    expect((await p.once(c, "s", [{ type: "text", text: "x" }], 10)).text).toBe("ok");
+    expect((await p.once(c, "s", [{ type: "text", text: "x" }], 10)).text).toBe("ok");
+    expect(sent.map((b) => Boolean(b.output_config))).toEqual([true, false, false]);
+    expect(sent.every((b) => b.zdr === true)).toBe(true);
   });
 });
