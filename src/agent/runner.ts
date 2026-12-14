@@ -372,12 +372,19 @@ export class TaskRun {
       }
 
       const results: ToolResult[] = [];
+      let skipRest = false;
       for (const call of turn.calls) {
         this.checkAlive();
+        if (skipRest) {
+          // The check before these calls said no: they don't run (each still needs an answer).
+          results.push({ id: call.id, parts: [{ type: "text", text: "Skipped: the check before this step was not approved." }], is_error: true });
+          continue;
+        }
         this.steps += 1;
         const res = await this.handle(call.name, call.args);
         if ("finished" in res) return res.finished;
         results.push({ id: call.id, parts: res.parts, is_error: res.is_error });
+        if (res.is_error && (call.name === "check_before_acting" || call.name === "done")) skipRest = true;
         this.failedInRow = res.is_error ? this.failedInRow + 1 : 0;
         notes.push(`${this.steps}. ${call.name}${res.is_error ? " (failed)" : ""}: ${textOf(res.parts).slice(0, 120)}`);
       }

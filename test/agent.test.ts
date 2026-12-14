@@ -196,6 +196,24 @@ describe("hosted agent", () => {
     expect(anthropic.actorModels[1]).toBe("claude-sonnet-5.5");
   });
 
+  it("runs a send in the same turn as its check only when the check approves", async () => {
+    const saved = anthropic.script;
+    const multi = (id: string, calls: [string, Record<string, unknown>][]): ActorTurn => ({ text: "", calls: calls.map(([name, args], i) => ({ id: `${id}${i}`, name, args })), usage: USAGE, ended: false });
+    anthropic.script = (turn) =>
+      [
+        multi("a", [["check_before_acting", { action: "press Enter to send", target: "#general" }], ["ghost_key", { key: "enter" }]]),
+        multi("b", [["check_before_acting", { action: "press Enter to send", target: "#design-team" }], ["ghost_key", { key: "enter" }]]),
+        call("c", "done", { summary: "Sent." }),
+      ][turn] ?? new Error("script over");
+    const t = await runTask("Send 'running late' in the #design-team Slack channel");
+    anthropic.script = saved;
+    expect(t.task.status).toBe("done");
+    // The wrong chat was refused and its Enter skipped; the right one's Enter ran in the same turn.
+    expect(pcCalls.filter((c) => c === "ghost_key")).toHaveLength(1);
+    const steps = t.events.filter((e) => e.kind === "step").map((e) => `${e.data.tool}:${e.data.outcome}`);
+    expect(steps).toEqual(["ghost_key:ok"]);
+  });
+
   it("moves to the next provider when one fails", async () => {
     anthropic.script = () => new Error("overloaded");
     anthropic.onceFail = true;

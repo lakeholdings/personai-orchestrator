@@ -42,7 +42,17 @@ tool call that looks like one (Enter key, a "Send" button, `pai_email` send, ...
 passed in the last two steps. The checker sees a fresh screenshot and the plan's targets and
 refuses near misses (a different channel, a DM instead of a channel).
 
+The actor may put the send in the same turn right after `check_before_acting` (one model turn
+fewer). If the check says no, the rest of that turn is skipped.
+
 `done` is accepted only after the checker confirms it on a fresh screenshot.
+
+## The person's own work
+
+Planner, actor and both checks treat what the person already has going (an unsent draft in the
+message box, unsaved work, a half-filled form, an open dialog) as theirs: set it aside, do the
+task, put it back exactly as it was, never send, submit or discard it. The target check refuses a
+send that would include an earlier draft; the final check isn't done until the draft is back.
 
 ## Credits
 
