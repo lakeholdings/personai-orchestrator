@@ -57,7 +57,10 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     const clientName = String((rpc.params?.clientInfo as { name?: unknown } | undefined)?.name ?? "unknown").slice(0, 100);
     const bytesIn = req.rawBody ? Buffer.byteLength(req.rawBody) : 0;
     const usage = (e: Partial<UsageEvent>, extra?: { reason?: string | null }) => {
-      ctx.meter.record({ account_id: key.account_id, device_id: key.device_id, key_id: key.key_id, kind: "mcp_request", ...e });
+      ctx.meter.record({
+        account_id: key.account_id, device_id: key.device_id, key_id: key.key_id, kind: "mcp_request",
+        client: session?.client_name ?? clientName, reason: extra?.reason ?? null, session: sessionKind, ...e,
+      });
       recent.add({
         key_id: key.key_id, method: rpc.method === "tools/call" ? `tools/call ${String(rpc.params?.name ?? "")}` : String(rpc.method ?? "?"),
         outcome: e.outcome ?? null, ms: e.duration_ms ?? Date.now() - started, bytes_out: e.bytes_out ?? 0, client: session?.client_name ?? clientName,

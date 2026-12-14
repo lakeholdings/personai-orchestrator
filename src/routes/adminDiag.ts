@@ -70,8 +70,8 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
       // Kept in the database, so calls from before a restart or redeploy show up here too
       // (mcp_calls above is in memory). Names, outcomes and timings only.
       usage_events: (
-        await ctx.db.query<{ at: Date; kind: string; tool: string | null; outcome: string | null; duration_ms: number | null; bytes_in: number; bytes_out: number; client: string | null; key_id: string | null; device_id: string | null }>(
-          `select at, kind, tool, outcome, duration_ms, bytes_in, bytes_out, client, key_id, device_id from usage_events
+        await ctx.db.query<{ at: Date; kind: string; tool: string | null; outcome: string | null; duration_ms: number | null; bytes_in: number; bytes_out: number; client: string | null; reason: string | null; session: string | null; key_id: string | null; device_id: string | null }>(
+          `select at, kind, tool, outcome, duration_ms, bytes_in, bytes_out, client, reason, session, key_id, device_id from usage_events
             where at > now() - make_interval(hours => $2::int) order by id desc limit $1`,
           [nUsage, hours],
         ).catch(() => ({ rows: [] }))

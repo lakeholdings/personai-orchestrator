@@ -16,10 +16,14 @@ export interface UsageEvent {
   bytes_out?: number;
   duration_ms?: number | null;
   client?: string | null;
+  /** Refusal code or error for a failed call (no screen contents). */
+  reason?: string | null;
+  /** MCP session kind: existing | implicit | new | restored. */
+  session?: string | null;
   at?: Date;
 }
 
-const COLS = ["at", "account_id", "device_id", "key_id", "kind", "tool", "outcome", "bytes_in", "bytes_out", "duration_ms", "client"];
+const COLS = ["at", "account_id", "device_id", "key_id", "kind", "tool", "outcome", "bytes_in", "bytes_out", "duration_ms", "client", "reason", "session"];
 
 export class Meter {
   private buf: UsageEvent[] = [];
@@ -47,7 +51,7 @@ export class Meter {
         const rows = batch.map((e, i) => {
           values.push(
             e.at, e.account_id, e.device_id ?? null, e.key_id ?? null, e.kind, e.tool ?? null, e.outcome ?? null,
-            e.bytes_in ?? 0, e.bytes_out ?? 0, e.duration_ms ?? null, e.client ?? null,
+            e.bytes_in ?? 0, e.bytes_out ?? 0, e.duration_ms ?? null, e.client ?? null, e.reason ?? null, e.session ?? null,
           );
           const b = i * COLS.length;
           return `(${COLS.map((_, j) => `$${b + j + 1}`).join(",")})`;

@@ -314,4 +314,13 @@ create table approvals (
 create index approvals_account on approvals(account_id, state, created_at desc);
 `,
   },
+  {
+    id: "007_usage_reason",
+    sql: `
+-- Why a call was refused or failed (the computer's refusal code, never screen contents), and
+-- which MCP session kind it used, so diagnostics survive restarts.
+alter table usage_events add column if not exists reason text;
+alter table usage_events add column if not exists session text;
+`,
+  },
 ];
