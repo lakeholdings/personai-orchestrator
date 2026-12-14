@@ -15,6 +15,7 @@ import { diag } from "../diag.js";
 import { createKey, revokeKey } from "../store/keys.js";
 import { deviceById } from "../store/devices.js";
 import { afterKeyRevoked } from "./device.js";
+import { recent } from "../mcp/recent.js";
 import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
@@ -173,6 +174,14 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
     await ctx.db.query(`delete from test_saved_connections where key_id = $1`, [k.id]);
     await afterKeyRevoked(ctx, k.id, k.device_id);
     return { ok: true };
+  });
+
+  /** The last MCP calls made with this account's keys: method, time taken, size, outcome. */
+  app.get("/test/api/calls", { preHandler: apiGuard }, async (_req, reply) => {
+    const r = await ctx.db.query<{ id: string; name: string }>(`select id, name from api_keys where account_id = $1`, [TEST_ACCOUNT]);
+    const names = new Map(r.rows.map((k) => [k.id, k.name]));
+    const calls = recent.forKeys(new Set(names.keys())).map((c) => ({ ...c, key_name: names.get(c.key_id) ?? c.key_id }));
+    return reply.header("cache-control", "no-store").send({ calls });
   });
 
   /** Why a computer is offline: when it last fetched its state and tried the relay. */

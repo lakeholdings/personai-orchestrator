@@ -78,6 +78,12 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
   </section>
 
   <section>
+    <h2>Recent AI calls <small id="callsrefreshed"></small></h2>
+    <p class="hint">What your AI apps asked for, how long each took and how big the answer was. Only names and timings are kept, never what was on screen.</p>
+    <table><thead><tr><th>When</th><th>Connection / app</th><th>Call</th><th>Result</th><th>Time</th><th>Size</th></tr></thead><tbody id="calls"><tr><td colspan="6">No calls yet.</td></tr></tbody></table>
+  </section>
+
+  <section>
     <h2>4. Try it from here</h2>
     <p class="hint">This page acts as the AI: it opens an MCP session with the key and calls the computer.</p>
     <div class="row">
@@ -277,8 +283,22 @@ $("call").onclick = async () => {
 // The app's "open the website" link lands here with ?code=, so the code is already filled in.
 const fromApp = new URLSearchParams(location.search).get("code");
 if (fromApp) $("code").value = fromApp.toUpperCase();
-loadDevices(); loadConns();
+async function loadCalls() {
+  const r = await fetch("/test/api/calls").then((x) => x.json()).catch(() => null);
+  const list = (r && r.calls) || [];
+  const kb = (n) => !n ? "" : n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  const ms = (n) => n < 1000 ? n + " ms" : (n / 1000).toFixed(1) + " s";
+  $("calls").innerHTML = list.length ? list.map((c) =>
+    "<tr><td><small>" + esc(new Date(c.at).toLocaleTimeString()) + "</small></td><td>" + esc(c.key_name) + "<br><small style='color:var(--muted)'>" + esc(c.client || "") + "</small></td>" +
+    "<td><code>" + esc(c.method) + "</code></td><td>" + esc(c.outcome || c.status || "") + "</td>" +
+    "<td" + (c.ms > 10000 ? " style='color:var(--bad)'" : "") + ">" + ms(c.ms) + "</td><td>" + kb(c.bytes_out) + "</td></tr>").join("")
+    : "<tr><td colspan='6'>No calls yet.</td></tr>";
+  $("callsrefreshed").textContent = "updated " + new Date().toLocaleTimeString();
+}
+
+loadDevices(); loadConns(); loadCalls();
 setInterval(loadDevices, 5000);
+setInterval(loadCalls, 4000);
 </script>
 </body>
 </html>`;

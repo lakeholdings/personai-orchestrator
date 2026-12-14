@@ -103,6 +103,23 @@ describe("MCP gateway", () => {
     expect((await mcp(h, key, [init])).status).toBe(400);
   });
 
+  it("rebuilds a session lost in a server restart instead of failing the AI app", async () => {
+    const seen: string[] = [];
+    pc.answer = (_s, msg) => {
+      seen.push(msg.method);
+      if (msg.method === "initialize") return { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "person.ai" } } };
+      if (msg.method === "tools/list") return { jsonrpc: "2.0", id: msg.id, result: { tools: [] } };
+      return null;
+    };
+    const lost = "ses_" + "A".repeat(20);
+    const r = await mcp(h, key, { jsonrpc: "2.0", id: 9, method: "tools/list" }, lost);
+    expect(r.status).toBe(200);
+    expect(r.session).toBe(lost);
+    expect(r.body.result.tools).toEqual([]);
+    expect((await pc.next("mcp_open")).session_id).toBe(lost);
+    expect(seen.slice(0, 3)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+  });
+
   it("fails waiting requests with -32001 when the computer closes the session", async () => {
     pc.answer = (_s, msg) => (msg.method === "initialize" ? { jsonrpc: "2.0", id: msg.id, result: {} } : null);
     const s = (await mcp(h, key, init)).session!;

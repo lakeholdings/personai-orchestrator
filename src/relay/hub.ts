@@ -40,6 +40,21 @@ export interface HubEvents {
 export class RelayHub {
   private locals = new Map<string, Local>();
   private waiters = new Map<string, Waiter>();
+  /** Sessions ended on purpose lately, so the gateway doesn't rebuild them (id -> time). */
+  private closed = new Map<string, number>();
+
+  /** True if the session was ended on purpose (not just lost in a restart) in the last day. */
+  wasClosed(sessionId: string): boolean {
+    const t = this.closed.get(sessionId);
+    return t !== undefined && Date.now() - t < 86_400_000;
+  }
+
+  private noteClosed(sessionId: string) {
+    this.closed.set(sessionId, Date.now());
+    if (this.closed.size > 10_000) {
+      for (const [k, t] of this.closed) if (Date.now() - t > 86_400_000 || this.closed.size > 8_000) this.closed.delete(k);
+    }
+  }
   private timers: NodeJS.Timeout[] = [];
 
   constructor(
@@ -284,6 +299,7 @@ export class RelayHub {
         this.resolveLocal(m.session_id, m.rpc_id, { kind: "reply", payload: m.payload });
         break;
       case "session_closed":
+        this.noteClosed(m.session_id);
         for (const key of [...this.waiters.keys()]) {
           if (key.startsWith(`${m.session_id}\n`)) {
             this.resolveLocal(m.session_id, key.slice(m.session_id.length + 1), { kind: "closed", reason: m.reason });

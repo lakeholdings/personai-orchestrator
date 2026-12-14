@@ -3,6 +3,7 @@
  * one JSON-RPC message per POST, `Authorization: Bearer pai_…`. Every call is checked,
  * rate limited and metered here, then relayed to the computer, which checks it again.
  */
+import { recent } from "./recent.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { bearer, type Ctx } from "../context.js";
 import { getAccount } from "../store/accounts.js";
@@ -38,6 +39,7 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     if (!key) return reply;
 
     const wait = await ctx.limiter.take(`key:${key.key_id}`, ctx.config.RATE_LIMIT_PER_KEY_PER_MIN);
+    if (wait) recent.add({ key_id: key.key_id, method: "rate_limited", status: 429, ms: 0 });
     if (wait) return reply.code(429).header("retry-after", wait).send(rpcError(null, -32000, "Too many requests for this key. Slow down."));
 
     const account = await getAccount(ctx.db, key.account_id);
@@ -54,17 +56,38 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     const isInit = rpc.method === "initialize";
     const clientName = String((rpc.params?.clientInfo as { name?: unknown } | undefined)?.name ?? "unknown").slice(0, 100);
     const bytesIn = req.rawBody ? Buffer.byteLength(req.rawBody) : 0;
-    const usage = (e: Partial<UsageEvent>) =>
+    const usage = (e: Partial<UsageEvent>) => {
       ctx.meter.record({ account_id: key.account_id, device_id: key.device_id, key_id: key.key_id, kind: "mcp_request", ...e });
+      recent.add({
+        key_id: key.key_id, method: rpc.method === "tools/call" ? `tools/call ${String(rpc.params?.name ?? "")}` : String(rpc.method ?? "?"),
+        outcome: e.outcome ?? null, ms: e.duration_ms ?? Date.now() - started, bytes_out: e.bytes_out ?? 0, client: session?.client_name ?? clientName,
+        sse: useSseFlag,
+      });
+    };
+    let useSseFlag = false;
 
     // ---- which session
     let session: SessionInfo | null = null;
     const sidHeader = req.headers["mcp-session-id"];
     if (typeof sidHeader === "string" && !isInit) {
       session = await ctx.hub.getSession(sidHeader);
-      if (!session || session.key_id !== key.key_id) {
-        // MCP: an unknown session is a 404, and the client starts a new one with initialize.
+      if (session && session.key_id !== key.key_id) {
         return reply.code(404).send(rpcError(rpc.id, -32001, "Session not found. Start a new session with initialize."));
+      }
+      if (!session) {
+        // The session was lost (server restart or redeploy). Many AI apps don't start over on a
+        // 404, so the session is rebuilt under the same id: it only ever belonged to this key.
+        if (!/^ses_[A-Za-z0-9]{10,40}$/.test(sidHeader) || ctx.hub.wasClosed(sidHeader)) {
+          return reply.code(404).send(rpcError(rpc.id, -32001, "Session not found. Start a new session with initialize."));
+        }
+        if (!(await ctx.hub.isOnline(key.device_id))) {
+          // Falls through to the offline answer below.
+        } else {
+          const restored = await restoreSession(ctx, req, key, sidHeader, clientName);
+          if (!restored) return reply.code(404).send(rpcError(rpc.id, -32001, "Session not found. Start a new session with initialize."));
+          session = restored;
+          recent.add({ key_id: key.key_id, method: "session_restored", status: 200, ms: Date.now() - started, client: clientName });
+        }
       }
     }
 
@@ -106,15 +129,33 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     // ---- notifications and responses: fire and forget
     if (!isRequest) {
       await ctx.hub.notify(session, rpc);
+      recent.add({ key_id: key.key_id, method: String(rpc.method ?? "reply"), status: 202, ms: Date.now() - started, client: session.client_name });
       return reply.code(202).send();
     }
 
     const useSse = rpc.method === "tools/call" && acceptsSse(req);
+    useSseFlag = useSse;
     if (useSse) return streamReply(ctx, req, reply, session, rpc, started, bytesIn, usage);
 
     const r = await ctx.hub.request(session, rpc as { id: unknown }, ctx.config.MCP_REPLY_TIMEOUT_S * 1000);
     return finish(reply, rpc, r, started, bytesIn, usage);
   });
+}
+
+/** Rebuilds a lost session under its old id: opens it on the computer and re-runs the handshake. */
+async function restoreSession(ctx: Ctx, req: FastifyRequest, key: KeyAuth, sessionId: string, clientName: string): Promise<SessionInfo | null> {
+  const s: SessionInfo = { session_id: sessionId, device_id: key.device_id, key_id: key.key_id, account_id: key.account_id, client_name: clientName };
+  const opened = await ctx.hub.openSession(
+    s, { name: clientName, version: null, ip: req.ip ?? "", user_agent: req.headers["user-agent"] ?? null }, key.sha256,
+  );
+  if (!opened) return null;
+  const init = await ctx.hub.request(s, {
+    jsonrpc: "2.0", id: `pai-restore-${Date.now()}`, method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: clientName, version: "restored" } },
+  } as { id: unknown }, 30_000);
+  if (init.kind !== "reply") return null;
+  await ctx.hub.notify(s, { jsonrpc: "2.0", method: "notifications/initialized" });
+  return s;
 }
 
 /** 401 challenge that points AI apps at the sign-in metadata (MCP authorization, RFC 9728). */
