@@ -41,7 +41,7 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
     <h2>1. Connect your PC</h2>
     <p class="hint">The person.ai app on this PC must point at this server. Then connect it the normal way.</p>
     <ol>
-      <li>Quit person.ai, then start it with the test server address (the <code>start-app-on-test-server</code> file in this kit does it).</li>
+      <li>Quit person.ai, then start it with the test server address (the <code>start-app-on-test-server</code> file in this kit does it; run it again if person.ai ever crashes and restarts).</li>
       <li>In the app, click <b>Connect</b>. It shows a code like <code>ABCD-EFGH</code>.</li>
       <li>Type that code here and approve.</li>
     </ol>
