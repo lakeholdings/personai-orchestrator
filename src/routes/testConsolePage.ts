@@ -319,6 +319,9 @@ function eventLine(e) {
   switch (e.kind) {
     case "started": return "Started";
     case "connected": return "Connected to the computer (" + d.tools + " tools)";
+    case "classified": return "Rated " + d.difficulty + ": " + (d.reason || "");
+    case "escalated": return "Moved to a stronger model: " + (d.reason || "");
+    case "recap": return "Started a fresh conversation (it got long)";
     case "plan": return "Plan: " + (d.title || "") + " (" + d.steps + " steps)";
     case "step": return "Step: " + d.tool + " \u2192 " + d.outcome + (d.ms ? " (" + (d.ms / 1000).toFixed(1) + " s)" : "") + (d.note ? " \u2014 " + d.note : "");
     case "check": return (d.kind === "final" ? "Final check: " : "Target check (" + (d.target || "") + "): ") + (d.approved ? "\u2705 " : "\u274c ") + (d.reason || "");
@@ -333,7 +336,7 @@ let openTask = null;
 async function loadTasks() {
   const [t, c, a] = await Promise.all([api("GET", "/v1/tasks?limit=5"), api("GET", "/v1/credits"), api("GET", "/v1/agent")]);
   if (c.status === 200) $("credits").textContent = c.data.balance + " credits left";
-  if (a.status === 200) $("agentstate").textContent = a.data.ready ? "Models: plan " + (a.data.roles.planner[0] || "?") + ", act " + (a.data.roles.actor[0] || "?") + ", check " + (a.data.roles.checker[0] || "?") + "." : "Not ready: no AI model keys are set on the server yet.";
+  if (a.status === 200) $("agentstate").textContent = a.data.ready ? "Models: plan " + (a.data.roles.planner[0] || "?") + ", act " + (a.data.roles.actor_easy[0] ? a.data.roles.actor_easy[0] + " on easy tasks, " : "") + (a.data.roles.actor[0] || "?") + (a.data.roles.actor_easy[0] ? " on hard ones" : "") + ", check " + (a.data.roles.checker[0] || "?") + "." : "Not ready: no AI model keys are set on the server yet.";
   const list = (t.data && t.data.tasks) || [];
   if (!openTask && list[0]) openTask = list[0].id;
   let detail = null;

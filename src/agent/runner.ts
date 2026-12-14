@@ -10,7 +10,7 @@
  */
 import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
-import { ACTOR_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
+import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
 import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
@@ -105,6 +105,10 @@ export class TaskRun {
   private spent = 0;
   private approvedUntilStep = -1;
   private plan: Plan = {};
+  private difficulty: "easy" | "hard" = "hard";
+  /** Failed steps in a row, and whether a checker said no, since the last success. */
+  private failedInRow = 0;
+  private checkerRejected = false;
   private pcTaskId: string | null = null;
 
   constructor(
@@ -168,6 +172,23 @@ export class TaskRun {
     throw new StopTask("failed", `No AI model could do the ${role} step (${errors.join("; ").slice(0, 300)}).`);
   }
 
+  private async classify(): Promise<"easy" | "hard"> {
+    if (this.router.choices("classifier").length === 0 || this.router.choices("actor_easy").length === 0) {
+      await this.event("classified", { difficulty: "hard", reason: "no cheap models available" });
+      return "hard";
+    }
+    let v: { difficulty?: string; reason?: string } | null = null;
+    try {
+      v = parseJson(await this.once("classifier", CLASSIFIER_SYSTEM, [{ type: "text", text: `Task: ${this.task.prompt}` }], 300));
+    } catch (e) {
+      if (e instanceof StopTask && e.status === "cancelled") throw e;
+      if (e instanceof StopTask && /credits/.test(e.message)) throw e;
+    }
+    const d = v?.difficulty === "easy" ? "easy" : "hard";
+    await this.event("classified", { difficulty: d, reason: String(v?.reason ?? "couldn't rate it, so treated as hard").slice(0, 120) });
+    return d;
+  }
+
   private async screenshot(): Promise<Part[]> {
     const tool = this.computer.tools.find((t) => t.name === "ghost_screenshot") ?? this.computer.tools.find((t) => /screenshot/i.test(t.name));
     if (!tool) return [{ type: "text", text: "(no screenshot tool on this computer)" }];
@@ -191,6 +212,9 @@ export class TaskRun {
       await this.event("started", {});
       await this.computer.open();
       await this.event("connected", { tools: this.computer.tools.length });
+
+      // ---- easy or hard? (cheap, text only; anything unclear counts as hard)
+      this.difficulty = await this.classify();
 
       // ---- plan
       const screen = await this.screenshot();
@@ -250,7 +274,8 @@ export class TaskRun {
   private async act(firstScreen: Part[]): Promise<string> {
     const tools = [...this.computer.tools.filter((t) => !HIDDEN_TOOLS.has(t.name)), ...VIRTUAL_TOOLS];
     const system = `${ACTOR_SYSTEM}\n\nHow this computer works (its briefing):\n${this.computer.instructions || "(none)"}`;
-    const choices = this.router.choices("actor");
+    let tier: "easy" | "hard" = this.difficulty;
+    let choices = this.router.choices(tier === "easy" ? "actor_easy" : "actor");
     let ci = 0;
     let session: ActorSession | null = null;
     let notes: string[] = [];
@@ -275,14 +300,22 @@ export class TaskRun {
       // Next model turn, moving to the next provider if this one fails.
       let turn: ActorTurn | null = null;
       while (!turn) {
-        const c = choices[ci];
+        let c = choices[ci];
+        if (!c && tier === "easy") {
+          // No cheap model could go on: hand the task to the stronger ones.
+          tier = "hard";
+          choices = this.router.choices("actor");
+          ci = 0;
+          c = choices[0];
+          await this.event("escalated", { reason: "the cheaper models failed" });
+        }
         if (!c) throw new StopTask("failed", "No AI model could continue the task.");
         if (!session) sessionBytes = 0;
         session ??= c.provider.actor(c.choice, system, tools, this.signal);
         sessionBytes += picBytes([...(pending.user ?? []), ...(pending.results ?? []).flatMap((r) => r.parts)]);
         try {
           turn = await session.next(pending);
-          await this.charge("actor", c.choice, turn.usage);
+          await this.charge(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.usage);
           if (turn.refused) {
             await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
             turn = null;
@@ -312,10 +345,28 @@ export class TaskRun {
         const res = await this.handle(call.name, call.args);
         if ("finished" in res) return res.finished;
         results.push({ id: call.id, parts: res.parts, is_error: res.is_error });
+        this.failedInRow = res.is_error ? this.failedInRow + 1 : 0;
         notes.push(`${this.steps}. ${call.name}${res.is_error ? " (failed)" : ""}: ${textOf(res.parts).slice(0, 120)}`);
       }
       await updateTask(this.ctx.db, this.task.id, { steps: this.steps });
       pending = { results };
+
+      // A cheap model that keeps failing, or that a checker turned down, hands over to a stronger one.
+      if (tier === "easy" && (this.failedInRow >= 2 || this.checkerRejected)) {
+        const why = this.checkerRejected ? "a checker turned down its step" : "two steps in a row failed";
+        tier = "hard";
+        choices = this.router.choices("actor");
+        ci = 0;
+        session = null;
+        const latest = imagesOf(results.flatMap((r) => r.parts));
+        firstScreen = latest.length ? latest.slice(-1) : await this.screenshot();
+        notes.push(`(handed over because ${why}; last result: ${textOf(results.flatMap((r) => r.parts)).slice(0, 200)})`);
+        pending = { user: opening() };
+        this.failedInRow = 0;
+        this.checkerRejected = false;
+        await this.event("escalated", { reason: why });
+        continue;
+      }
       const incoming = picBytes(results.flatMap((r) => r.parts));
       if (sessionBytes + incoming > this.limits.maxRequestBytes) {
         const latest = imagesOf(results.flatMap((r) => r.parts));
@@ -343,6 +394,7 @@ export class TaskRun {
         this.approvedUntilStep = this.steps + 2;
         return { parts: [{ type: "text", text: `Approved: ${v.reason ?? ""} Go ahead with exactly that action now.` }], is_error: false };
       }
+      this.checkerRejected = true;
       return { parts: [{ type: "text", text: `Not approved: ${v.reason ?? ""}${v.fix ? ` Fix: ${v.fix}` : ""}` }, ...imagesOf(screen)], is_error: true };
     }
 
@@ -377,6 +429,7 @@ export class TaskRun {
       const v = parseJson<{ done?: boolean; reason?: string; next?: string | null }>(verdictText) ?? { done: false, reason: "The checker's answer couldn't be read." };
       await this.event("check", { kind: "final", approved: Boolean(v.done), reason: v.reason ?? "" });
       if (v.done) return { finished: summary };
+      this.checkerRejected = true;
       return { parts: [{ type: "text", text: `Not done yet: ${v.reason ?? ""}${v.next ? ` Still needed: ${v.next}` : ""}` }, ...imagesOf(screen)], is_error: true };
     }
 

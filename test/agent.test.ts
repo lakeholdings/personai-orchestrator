@@ -6,7 +6,7 @@ import { creditBalance, grantCredits } from "../src/agent/store.js";
 import { AnthropicProvider } from "../src/agent/providers/anthropic.js";
 import { OpenAICompatProvider } from "../src/agent/providers/openaiCompat.js";
 import { CheapInferenceProvider } from "../src/agent/providers/cheapInference.js";
-import { FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "../src/agent/prompts.js";
+import { CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "../src/agent/prompts.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, ProviderName, ToolDef, Usage } from "../src/agent/types.js";
 
 const USAGE: Usage = { input: 10_000, output: 1_000, cache_read: 0, cache_write: 0 };
@@ -16,11 +16,18 @@ type Script = (turn: number, input: { results?: { id: string; parts: Part[]; is_
 class FakeProvider implements Provider {
   actorInputs: { results?: { id: string; parts: Part[]; is_error?: boolean }[]; user?: Part[] }[] = [];
   onceCalls: string[] = [];
+  actorModels: string[] = [];
+  /** Script used for cheap "easy" models, when set. */
+  easyScript: Script | null = null;
   constructor(readonly name: ProviderName, public script: Script, public onceFail = false) {}
 
   async once(_c: ModelChoice, system: string, user: Part[]) {
     if (this.onceFail) throw new Error("provider down");
     const text = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+    if (system === CLASSIFIER_SYSTEM) {
+      this.onceCalls.push("classify");
+      return { text: JSON.stringify({ difficulty: /^Task: easy:/.test(text) ? "easy" : "hard", reason: "test" }), usage: USAGE };
+    }
     if (system === PLANNER_SYSTEM) {
       this.onceCalls.push("plan");
       return { text: JSON.stringify({ title: "Send late note", steps: ["open Slack", "go to #design-team", "send"], targets: [{ what: "Slack channel", must_be: "#design-team" }], success_criteria: ["message visible in #design-team"], question_for_person: null }), usage: USAGE };
@@ -43,11 +50,13 @@ class FakeProvider implements Provider {
 
   actor(choice: ModelChoice, _system: string, _tools: ToolDef[]): ActorSession {
     let turn = 0;
+    const script = this.easyScript && /flash|luna|glm/.test(choice.model) ? this.easyScript : this.script;
     return {
       choice,
       next: async (input) => {
         this.actorInputs.push(input);
-        const r = this.script(turn++, input);
+        this.actorModels.push(choice.model);
+        const r = script(turn++, input);
         if (r instanceof Error) throw r;
         return r;
       },
@@ -145,13 +154,43 @@ describe("hosted agent", () => {
     expect(pcCalls).toContain("pai_task:start");
     expect(pcCalls.at(-1)).toBe("pai_task:finish");
 
-    // Charged: 6 actor turns + plan + 2 target checks + final check + summary, all on the fake Anthropic.
+    // Charged: classify + plan + 6 actor turns + 2 target checks + final check + summary.
     const models = t.events.filter((e) => e.kind === "model");
-    expect(models).toHaveLength(11);
+    expect(models).toHaveLength(12);
+    expect(t.events.find((e) => e.kind === "classified")?.data.difficulty).toBe("hard");
+    expect(models.filter((e) => e.data.role === "actor").every((e) => e.data.model === "claude-sonnet-5.5")).toBe(true);
     const balance = await creditBalance(h.db, "acct_agent");
     expect(balance).toBeLessThan(500);
     expect(t.task.credits_used).toBeCloseTo(500 - balance, 2);
     expect((await json(h, "GET", "/v1/credits", undefined, user)).body.balance).toBeCloseTo(balance, 1);
+  });
+
+  it("does easy tasks on a cheap model and hands over to a stronger one after two failed steps", async () => {
+    anthropic.actorModels = [];
+    anthropic.easyScript = (turn) => call(`x${turn}`, "ghost_key", { key: "enter" }); // keeps getting held
+    const t = await runTask("easy: send 'hi' in #design-team");
+    anthropic.easyScript = null;
+    expect(t.task.status).toBe("done");
+    expect(t.events.find((e) => e.kind === "classified")?.data.difficulty).toBe("easy");
+    expect(t.events.find((e) => e.kind === "escalated")?.data.reason).toBe("two steps in a row failed");
+    expect(anthropic.actorModels.slice(0, 2)).toEqual(["gemini-3.8-flash", "gemini-3.8-flash"]);
+    expect(anthropic.actorModels.at(-1)).toBe("claude-sonnet-5.5");
+    // The planner and checkers stayed on the strong model.
+    const roles = t.events.filter((e) => e.kind === "model").map((e) => `${e.data.role}:${e.data.model}`);
+    expect(roles).toContain("planner:claude-opus-5.5");
+    expect(roles).toContain("checker:claude-opus-5.5");
+    expect(roles).toContain("actor_easy:gemini-3.8-flash");
+  });
+
+  it("an easy task hands over as soon as a checker says no", async () => {
+    anthropic.actorModels = [];
+    anthropic.easyScript = (turn) => [call("w1", "check_before_acting", { action: "press Enter to send", target: "#general" })][turn] ?? new Error("over");
+    const t = await runTask("easy: send 'hi' in #design-team");
+    anthropic.easyScript = null;
+    expect(t.task.status).toBe("done");
+    expect(t.events.find((e) => e.kind === "escalated")?.data.reason).toBe("a checker turned down its step");
+    expect(anthropic.actorModels[0]).toBe("gemini-3.8-flash");
+    expect(anthropic.actorModels[1]).toBe("claude-sonnet-5.5");
   });
 
   it("moves to the next provider when one fails", async () => {

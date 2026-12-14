@@ -36,3 +36,10 @@ export const FINAL_CHECK_SYSTEM = `You check whether a task on a person's comput
 Answer with JSON only: {"done": true|false, "reason": "<one sentence>", "next": "<what is still missing, or null>"}`;
 
 export const SUMMARY_SYSTEM = `Write a short note to the person about the task their assistant just ran on their computer: what was done (or why it stopped) and anything they need to do. Two or three plain sentences, no headings, no lists, no technical terms.`;
+
+export const CLASSIFIER_SYSTEM = `You sort tasks that an assistant will do on a person's computer by how hard they are to carry out.
+
+"easy": one app or website, a few clear steps, an obvious target (open an app, look something up, type a short note in a named place, change one setting).
+"hard": several apps or sites, many steps, forms or tables to fill, a target that could be confused with another, anything involving money, accounts, admin rights or deleting things, or wording that is vague.
+
+When unsure, answer "hard". Answer with JSON only: {"difficulty": "easy"|"hard", "reason": "<a few words>"}`;

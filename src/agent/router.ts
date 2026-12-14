@@ -14,6 +14,13 @@ const CI = "cheapinference" as const;
  * Direct OpenAI is left out: it has to go through a fixed-IP proxy, which the server doesn't have.
  */
 export const DEFAULT_ROUTES: Record<Role, ModelChoice[]> = {
+  // Rates each task easy or hard from its wording: text only, so the cheapest models.
+  classifier: [
+    { provider: CI, model: "gpt-5.6-luna", effort: "low" },
+    { provider: CI, model: "deepseek-v4.1-flash", effort: "low" },
+    { provider: CI, model: "claude-haiku-5.5", effort: "low" },
+    { provider: "anthropic", model: "claude-haiku-5-5", effort: "low" },
+  ],
   // Plans once per task: the strongest models, medium effort.
   planner: [
     { provider: CI, model: "claude-opus-5.5", effort: "medium" },
@@ -22,7 +29,15 @@ export const DEFAULT_ROUTES: Record<Role, ModelChoice[]> = {
     { provider: CI, model: "gpt-5.6-sol", effort: "medium" },
     { provider: "anthropic", model: "claude-opus-5-5", effort: "medium" },
   ],
-  // Acts step by step with a picture each turn: most of the tokens, so a mid-price model that sees.
+  // Acts on easy tasks: cheap models that can see screenshots (about a tenth of Sonnet's price).
+  // Two failed steps or a checker rejection moves the task up to "actor".
+  actor_easy: [
+    { provider: CI, model: "gemini-3.8-flash", effort: "low" },
+    { provider: CI, model: "glm-5.3-flash", effort: "low" },
+    { provider: CI, model: "gpt-5.6-luna", effort: "low" },
+    { provider: CI, model: "deepseek-v4.1-flash", effort: "low" },
+  ],
+  // Acts on hard tasks, and takes over easy ones that stall: a mid-price model that sees.
   actor: [
     { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
     { provider: CI, model: "claude-sonnet-5", effort: "medium" },
@@ -62,6 +77,7 @@ export const DEFAULT_PRICES: Record<string, Price> = {
   "gpt-5.6-terra": { input: 2, output: 12, cache_read: 0.2 },
   "gpt-5.6-luna": { input: 0.2, output: 1.2, cache_read: 0.02 },
   "deepseek-v4.1-flash": { input: 0.15, output: 0.6, cache_read: 0.015 },
+  "glm-5.3-flash": { input: 0.15, output: 0.5, cache_read: 0.015 },
   "claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2 },
   "claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.1 },
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cache_read: 0.01 },

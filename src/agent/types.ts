@@ -7,7 +7,7 @@
 /** One piece of a message: text or a picture (screenshots from the computer). */
 export type Part = { type: "text"; text: string } | { type: "image"; mime: string; data: string };
 
-export type Role = "planner" | "actor" | "checker" | "summarizer";
+export type Role = "classifier" | "planner" | "actor_easy" | "actor" | "checker" | "summarizer";
 export type Effort = "low" | "medium" | "high";
 export type ProviderName = "cheapinference" | "anthropic" | "openai" | "gemini";
 

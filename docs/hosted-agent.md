@@ -15,10 +15,15 @@ otherwise list prices (it never charges above list).
 
 | Role | Does | Order |
 |---|---|---|
+| classifier | rates the task easy or hard from its wording (unclear = hard) | CI gpt-5.6-luna, deepseek-v4.1-flash, claude-haiku-5.5; direct claude-haiku-5-5 |
 | planner | one plan per task: steps, exact targets, risky actions, success criteria | CI claude-opus-5.5, claude-sonnet-5.5, claude-opus-4.8, gpt-5.6-sol; direct claude-opus-5-5 |
-| actor | acts step by step with a screenshot each turn | CI claude-sonnet-5.5, claude-sonnet-5, gemini-3.8-flash, gpt-5.6-terra; direct claude-sonnet-5-5 |
+| actor_easy | acts on easy tasks with a screenshot each turn | CI gemini-3.8-flash, glm-5.3-flash, gpt-5.6-luna, deepseek-v4.1-flash |
+| actor | acts on hard tasks, and takes over an easy one after 2 failed steps in a row or any checker rejection | CI claude-sonnet-5.5, claude-sonnet-5, gemini-3.8-flash, gpt-5.6-terra; direct claude-sonnet-5-5 |
 | checker | confirms the target before anything is sent/paid/deleted/published/submitted, and confirms "done" | same as planner |
 | summarizer | short note to the person | CI claude-haiku-5.5, gpt-5.6-luna, deepseek-v4.1-flash, claude-sonnet-5.5; direct claude-haiku-5-5 |
+
+Planning and checking always stay on the strong models: they run a few times per task and are
+what catch mistakes like the wrong chat. If no cheap model can go on, the task also moves up.
 
 Direct Anthropic (`ANTHROPIC_API_KEY`) is the last resort when set. Direct OpenAI is not in the
 defaults: OpenAI calls have to come from one fixed IP through a proxy, which this server doesn't

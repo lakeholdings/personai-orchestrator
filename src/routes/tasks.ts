@@ -31,7 +31,7 @@ export async function taskRoutes(app: FastifyInstance, ctx: Ctx, agent: AgentSer
     r.get("/v1/agent", async () => (await agent.router.prepare(), {
       ready: agent.router.ready,
       roles: Object.fromEntries(
-        (["planner", "actor", "checker", "summarizer"] as const).map((role) => [role, agent.router.choices(role).map((c) => c.choice.model)]),
+        (["classifier", "planner", "actor_easy", "actor", "checker", "summarizer"] as const).map((role) => [role, agent.router.choices(role).map((c) => c.choice.model)]),
       ),
     }));
 
