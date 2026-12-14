@@ -222,4 +222,17 @@ create table oauth_refresh (
 );
 `,
   },
+  {
+    id: "004_test_saved_connections",
+    sql: `
+-- TEST SERVERS ONLY (TEST_MODE=1): keys kept readable so the test page can show a connection again.
+-- Production never writes here; real keys are only ever stored hashed.
+create table test_saved_connections (
+  key_id text primary key references api_keys(id) on delete cascade,
+  label text not null,
+  key_plain text not null,
+  created_at timestamptz not null default now()
+);
+`,
+  },
 ];

@@ -31,6 +31,10 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
   .pill.on i { background:var(--ok); }
   .msg { margin-top:10px; font-size:14px; } .msg.ok { color:var(--ok); } .msg.bad { color:var(--bad); }
   ol { margin:6px 0 0 18px; padding:0; } li { margin:4px 0; }
+  .conn { border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-top:12px; }
+  .conn .top { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+  .field { margin-top:10px; } .field label { display:block; font-size:13px; color:var(--muted); margin-bottom:3px; }
+  .field .row { flex-wrap:nowrap; } .field input { flex:1; min-width:0; font-family:ui-monospace,Consolas,monospace; font-size:13px; background:#f4f1ee; }
   code { font-family:ui-monospace,Consolas,monospace; font-size:13px; background:#f4f1ee; padding:1px 5px; border-radius:4px; }
 </style>
 </head>
@@ -62,11 +66,15 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
 
   <section>
     <h2>3. Connect an AI</h2>
-    <p class="hint"><b>Easiest, with sign-in (no key to copy):</b> in Claude (web or desktop) open Settings, then Connectors, then Add custom connector. In ChatGPT open Settings, then Connectors (developer mode). Paste this server address:</p>
-    <pre id="oauthurl"></pre>
-    <p class="hint">The AI app opens a person.ai page. Type the test password, pick your computer, and click Allow. Claude Code works the same way: <code id="ccoauth"></code>, then type <code>/mcp</code> and pick it to sign in.</p>
-    <p class="hint" style="margin-top:14px"><b>Or with a key</b> (for apps that don't do sign-in): click Create key next to a computer above. Each key is shown once.</p>
-    <div id="keyout" class="hint">No key created yet.</div>
+    <p class="hint"><b>Saved connections.</b> Each one is a server address plus a bearer token header for one computer. They stay here, so you can come back and copy them any time. Revoke one to cut it off.</p>
+    <div class="row">
+      <input id="connlabel" placeholder="Name, e.g. Muse on laptop" style="flex:1;min-width:200px">
+      <select id="conndev"></select>
+      <button id="conncreate">Create connection</button>
+    </div>
+    <div id="connmsg" class="msg"></div>
+    <div id="conns"></div>
+    <p class="hint" style="margin-top:18px"><b>Apps with sign-in</b> (Claude, ChatGPT) don't need a token: add a custom connector with the address <code id="oauthurl"></code>, then type the test password and pick your computer.</p>
   </section>
 
   <section>
@@ -89,7 +97,6 @@ const $ = (id) => document.getElementById(id);
 let session = null;
 const MCP_URL = location.origin + "/mcp";
 $("oauthurl").textContent = MCP_URL;
-$("ccoauth").textContent = "claude mcp add --transport http person-ai-test " + MCP_URL;
 
 async function token() {
   if (!session || Date.parse(session.expires_at) - Date.now() < 60_000) {
@@ -136,8 +143,12 @@ async function loadDevices() {
     return "<tr><td><b>" + esc(x.name) + "</b><br><small style='color:var(--muted)'>" + esc(x.id) + "</small></td>" +
       "<td><span class='pill " + (x.online ? "on" : "") + "'><i></i>" + (x.online ? "Online" : "Offline") + "</span>" + (x.online ? "" : "<br><small style='color:var(--muted)'>" + esc(why(dg[x.id])) + "</small>") + "</td>" +
       "<td>" + esc(x.app_version || "?") + "</td><td>" + n + "</td>" +
-      "<td><button class='ghost' data-dev='" + esc(x.id) + "' data-name='" + esc(x.name) + "'>Create key</button></td></tr>";
+      "<td><button class='ghost' data-dev='" + esc(x.id) + "'>New connection</button></td></tr>";
   });
+  const devs = (d.data && d.data.devices) || [];
+  const cur = $("conndev").value;
+  $("conndev").innerHTML = devs.length ? devs.map((x) => "<option value='" + esc(x.id) + "'>" + esc(x.name) + "</option>").join("") : "<option value=''>No computers yet</option>";
+  if (cur && devs.some((x) => x.id === cur)) $("conndev").value = cur;
   $("devices").innerHTML = rows.length ? rows.join("") : "<tr><td colspan='5'>No computers yet. Do step 1.</td></tr>";
   $("refreshed").textContent = "updated " + new Date().toLocaleTimeString();
   if (g) {
@@ -145,28 +156,53 @@ async function loadDevices() {
     $("diag").innerHTML = "The app is told to connect to <code>" + esc(g.relay_url) + "</code>." +
       (rej ? " Last refused connection: " + esc(rej.reason) + ", " + esc(ago(rej.at)) + "." : "");
   }
-  for (const b of document.querySelectorAll("button[data-dev]")) b.onclick = () => createKey(b.dataset.dev, b.dataset.name);
+  for (const b of document.querySelectorAll("button[data-dev]")) b.onclick = () => { $("conndev").value = b.dataset.dev; $("connlabel").focus(); $("connlabel").scrollIntoView({ block: "center" }); };
 }
 
-async function createKey(deviceId, name) {
-  const r = await api("POST", "/v1/devices/" + encodeURIComponent(deviceId) + "/keys", { name: "Test key " + new Date().toLocaleTimeString(), scopes: ["full"] });
-  if (r.status !== 200) { $("keyout").textContent = "Couldn't create a key: " + JSON.stringify(r.data); return; }
-  const key = r.data.key, url = r.data.mcp_url;
-  $("trykey").value = key;
-  const json = JSON.stringify({ mcpServers: { "person-ai-test": { type: "http", url, headers: { Authorization: "Bearer " + key } } } }, null, 2);
-  const link = url.replace(/\/mcp$/, "/mcp/k/") + key;
-  const h = (t) => "<p class='hint' style='margin-top:14px'>" + t + "</p>";
-  $("keyout").innerHTML =
-    "<b>Key for " + esc(name) + "</b> (copy it now; it isn't shown again)<pre>" + esc(key) + "</pre>" +
-    h("<b>Server address</b> and <b>header</b>, for apps that ask for them separately:") +
-    "<pre>" + esc(url) + "\nAuthorization: Bearer " + esc(key) + "</pre>" +
-    h("<b>One link with the key inside</b>, for apps that only take an address. Anyone with this link controls the computer, so keep it private:") +
-    "<pre>" + esc(link) + "</pre>" +
-    h("<b>Claude Code</b>, in a terminal on any computer:") +
-    "<pre>claude mcp add --transport http person-ai-test " + esc(url) + " --header \"Authorization: Bearer " + esc(key) + "\"</pre>" +
-    h("<b>Cursor, VS Code, Windsurf and other apps that take a JSON config:</b>") + "<pre>" + esc(json) + "</pre>";
-  loadDevices();
+function field(label, value) {
+  return "<div class='field'><label>" + esc(label) + "</label><div class='row'><input readonly value='" + esc(value) + "'>" +
+    "<button class='ghost' data-copy='" + esc(value) + "'>Copy</button></div></div>";
 }
+
+async function loadConns() {
+  const r = await fetch("/test/api/connections").then((x) => x.json()).catch(() => null);
+  const list = (r && r.connections) || [];
+  if (list[0] && !$("trykey").value) $("trykey").value = list[0].key;
+  $("conns").innerHTML = list.length ? list.map((c) =>
+    "<div class='conn'><div class='top'><div><b>" + esc(c.label) + "</b> <small style='color:var(--muted)'>for " + esc(c.device_name || c.device_id) +
+    ", made " + esc(ago(c.created_at)) + (c.last_used_at ? ", last used " + esc(ago(c.last_used_at)) : ", not used yet") + "</small></div>" +
+    "<div class='row'><button class='ghost' data-try='" + esc(c.key) + "'>Use in step 4</button><button class='ghost' data-revoke='" + esc(c.key_id) + "'>Revoke</button></div></div>" +
+    field("Server URL", c.mcp_url) +
+    field("Header", c.header) +
+    field("Bearer token only (for a separate token box)", c.key) +
+    field("Link with the token inside (for apps that only take a URL; keep private)", c.link) +
+    "</div>").join("") : "<p class='hint' style='margin-top:12px'>No saved connections yet.</p>";
+  for (const b of document.querySelectorAll("button[data-copy]")) b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); } catch { const i = b.previousSibling; i.select(); document.execCommand("copy"); }
+    b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1200);
+  };
+  for (const b of document.querySelectorAll("button[data-try]")) b.onclick = () => { $("trykey").value = b.dataset.try; $("trykey").scrollIntoView({ block: "center" }); };
+  for (const b of document.querySelectorAll("button[data-revoke]")) b.onclick = async () => {
+    b.disabled = true;
+    const x = await fetch("/test/api/connections/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" });
+    show($("connmsg"), x.ok ? "Revoked. Anything using it is cut off now." : "Couldn't revoke it.", x.ok);
+    loadConns(); loadDevices();
+  };
+}
+
+$("conncreate").onclick = async () => {
+  const device_id = $("conndev").value;
+  if (!device_id) return show($("connmsg"), "Connect a computer first (step 1).", false);
+  $("conncreate").disabled = true;
+  const r = await fetch("/test/api/connections", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ device_id, label: $("connlabel").value.trim() }) });
+  $("conncreate").disabled = false;
+  if (!r.ok) return show($("connmsg"), "Couldn't create it: " + (await r.text()), false);
+  const c = await r.json();
+  $("connlabel").value = ""; $("trykey").value = c.key;
+  show($("connmsg"), "Saved. Copy the server URL and header below into your app.", true);
+  loadConns(); loadDevices();
+};
 
 // ---- a tiny MCP client (Streamable HTTP), like an outside AI
 let mcpSession = null, rpcId = 1;
@@ -241,7 +277,7 @@ $("call").onclick = async () => {
 // The app's "open the website" link lands here with ?code=, so the code is already filled in.
 const fromApp = new URLSearchParams(location.search).get("code");
 if (fromApp) $("code").value = fromApp.toUpperCase();
-loadDevices();
+loadDevices(); loadConns();
 setInterval(loadDevices, 5000);
 </script>
 </body>

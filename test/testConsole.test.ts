@@ -27,6 +27,33 @@ describe("test console (local test server only)", () => {
     expect((await json(h, "GET", "/v1/devices", undefined, s2.token)).body.devices).toHaveLength(1);
   });
 
+  it("keeps saved connections that can be copied again, and revokes them", async () => {
+    const s = await (await fetch(`${h.base}/test/api/session`, { method: "POST" })).json();
+    const pc = await linkComputer(h, s.token, "Conn PC");
+    const post = (body: unknown) =>
+      fetch(`${h.base}/test/api/connections`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await post({ device_id: "dev_nope", label: "x" })).status).toBe(404);
+    const made = await (await post({ device_id: pc.deviceId, label: "Muse on laptop" })).json();
+    expect(made.key).toMatch(/^pai_/);
+    expect(made.header).toBe(`Authorization: Bearer ${made.key}`);
+    expect(made.mcp_url).toMatch(/\/mcp$/);
+    // Still there on a later visit, with the same token.
+    const list = await (await fetch(`${h.base}/test/api/connections`)).json();
+    const saved = list.connections.find((c: { key_id: string }) => c.key_id === made.key_id);
+    expect(saved).toMatchObject({ label: "Muse on laptop", key: made.key, device_name: "Conn PC" });
+    // The token works on the MCP gateway (not a 401).
+    const mcp = await fetch(`${h.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${made.key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }) });
+    expect(mcp.status).not.toBe(401);
+    // Revoke: gone from the list, and the token stops working.
+    expect((await fetch(`${h.base}/test/api/connections/${made.key_id}`, { method: "DELETE" })).status).toBe(200);
+    const after = await (await fetch(`${h.base}/test/api/connections`)).json();
+    expect(after.connections.some((c: { key_id: string }) => c.key_id === made.key_id)).toBe(false);
+    const dead = await fetch(`${h.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${made.key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }) });
+    expect(dead.status).toBe(401);
+  });
+
   it("in the cloud, asks for the console password", async () => {
     const pw = "correct-horse-battery-staple-42";
     const cloud = await startHarness({ env: { TEST_MODE: "1", TEST_CONSOLE_PASSWORD: pw } });

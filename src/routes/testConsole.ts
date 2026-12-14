@@ -12,6 +12,9 @@ import { safeEqualHex, sha256Hex } from "../util/crypto.js";
 import { getAccount, setEntitlements, upsertAccount } from "../store/accounts.js";
 import { mintUserToken } from "../store/userTokens.js";
 import { diag } from "../diag.js";
+import { createKey, revokeKey } from "../store/keys.js";
+import { deviceById } from "../store/devices.js";
+import { afterKeyRevoked } from "./device.js";
 import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
@@ -116,6 +119,60 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
       relay_url: ctx.config.RELAY_PUBLIC_URL,
       mcp_url: ctx.config.MCP_PUBLIC_URL,
     };
+  });
+
+  // ---- Saved connections (test servers only): a key kept readable, so its address and header
+  // can be copied again later. Real accounts never get this; their keys are shown once.
+  const connView = (r: { key_id: string; label: string; key_plain: string; device_id: string; device_name: string | null; created_at: Date | string; last_used_at: Date | string | null }) => ({
+    key_id: r.key_id,
+    label: r.label,
+    device_id: r.device_id,
+    device_name: r.device_name,
+    created_at: new Date(r.created_at).toISOString(),
+    last_used_at: r.last_used_at ? new Date(r.last_used_at).toISOString() : null,
+    mcp_url: ctx.config.MCP_PUBLIC_URL,
+    header: `Authorization: Bearer ${r.key_plain}`,
+    key: r.key_plain,
+    link: `${ctx.config.MCP_PUBLIC_URL}/k/${r.key_plain}`,
+  });
+
+  app.get("/test/api/connections", { preHandler: apiGuard }, async (_req, reply) => {
+    await ensureTestAccount(ctx);
+    const r = await ctx.db.query<Parameters<typeof connView>[0]>(
+      `select c.key_id, c.label, c.key_plain, c.created_at, k.device_id, k.last_used_at, d.name as device_name
+         from test_saved_connections c
+         join api_keys k on k.id = c.key_id
+         left join devices d on d.id = k.device_id
+        where k.account_id = $1 and k.revoked_at is null
+        order by c.created_at desc`,
+      [TEST_ACCOUNT],
+    );
+    return reply.header("cache-control", "no-store").send({ connections: r.rows.map(connView) });
+  });
+
+  app.post("/test/api/connections", { preHandler: apiGuard }, async (req, reply) => {
+    await ensureTestAccount(ctx);
+    const b = (req.body ?? {}) as { device_id?: unknown; label?: unknown };
+    const deviceId = typeof b.device_id === "string" ? b.device_id : "";
+    const label = (typeof b.label === "string" ? b.label.trim() : "").slice(0, 80) || `Connection ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
+    const d = await deviceById(ctx.db, deviceId);
+    if (!d || d.account_id !== TEST_ACCOUNT) return reply.code(404).send({ error: "not_found", message: "No such computer." });
+    const { key, record } = await createKey(ctx.db, {
+      account_id: TEST_ACCOUNT, device_id: d.id, name: label, scopes: ["full"], expires_at: null, allowed_clients: [],
+    });
+    await ctx.db.query(`insert into test_saved_connections (key_id, label, key_plain) values ($1,$2,$3)`, [record.id, label, key]);
+    await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
+    return reply.header("cache-control", "no-store").send(connView({
+      key_id: record.id, label, key_plain: key, device_id: d.id, device_name: d.name, created_at: new Date(), last_used_at: null,
+    }));
+  });
+
+  app.delete<{ Params: { id: string } }>("/test/api/connections/:id", { preHandler: apiGuard }, async (req, reply) => {
+    const k = await revokeKey(ctx.db, req.params.id, { account_id: TEST_ACCOUNT });
+    if (!k) return reply.code(404).send({ error: "not_found" });
+    await ctx.db.query(`delete from test_saved_connections where key_id = $1`, [k.id]);
+    await afterKeyRevoked(ctx, k.id, k.device_id);
+    return { ok: true };
   });
 
   /** Why a computer is offline: when it last fetched its state and tried the relay. */
