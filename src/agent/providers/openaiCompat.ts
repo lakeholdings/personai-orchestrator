@@ -26,8 +26,14 @@ const effortOf = (choice: ModelChoice) => choice.effort ?? "medium";
 export class OpenAICompatProvider implements Provider {
   private client: OpenAI;
 
-  constructor(readonly name: Extract<ProviderName, "openai" | "gemini">, apiKey: string, client?: OpenAI) {
-    this.client = client ?? new OpenAI({ apiKey, maxRetries: 2, timeout: 5 * 60_000, ...(name === "gemini" ? { baseURL: GEMINI_BASE } : {}) });
+  constructor(
+    readonly name: ProviderName,
+    apiKey: string,
+    client?: OpenAI,
+    private opts: { baseURL?: string; extraBody?: Record<string, unknown> } = {},
+  ) {
+    const baseURL = opts.baseURL ?? (name === "gemini" ? GEMINI_BASE : undefined);
+    this.client = client ?? new OpenAI({ apiKey, maxRetries: 2, timeout: 5 * 60_000, ...(baseURL ? { baseURL } : {}) });
   }
 
   private create(choice: ModelChoice, messages: Msg[], tools: OpenAI.Chat.Completions.ChatCompletionTool[] | undefined, maxTokens: number, signal?: AbortSignal) {
@@ -38,7 +44,8 @@ export class OpenAICompatProvider implements Provider {
         max_completion_tokens: maxTokens,
         reasoning_effort: effortOf(choice),
         ...(tools?.length ? { tools } : {}),
-      },
+        ...this.opts.extraBody,
+      } as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
       { signal },
     );
   }

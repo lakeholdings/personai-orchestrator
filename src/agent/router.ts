@@ -3,39 +3,65 @@
  * The first choice whose provider has a key is used; on an error the next one is tried.
  * Everything can be changed without a code change through AGENT_MODELS_JSON / AGENT_PRICES_JSON.
  */
+import { CheapInferenceProvider } from "./providers/cheapInference.js";
 import type { ModelChoice, Provider, ProviderName, Role, Usage } from "./types.js";
 
+const CI = "cheapinference" as const;
+
+/**
+ * CheaperInference first for every role (cheapest, zero retention), several models deep, because
+ * the router skips any it doesn't list. Direct Anthropic is the last resort if its key is set.
+ * Direct OpenAI is left out: it has to go through a fixed-IP proxy, which the server doesn't have.
+ */
 export const DEFAULT_ROUTES: Record<Role, ModelChoice[]> = {
-  // Plans once per task and judges risky steps: the strongest models, medium effort.
+  // Plans once per task: the strongest models, medium effort.
   planner: [
+    { provider: CI, model: "claude-opus-5.5", effort: "medium" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
+    { provider: CI, model: "claude-opus-4.8", effort: "medium" },
+    { provider: CI, model: "gpt-5.6-sol", effort: "medium" },
     { provider: "anthropic", model: "claude-opus-5-5", effort: "medium" },
-    { provider: "openai", model: "gpt-6.2-sol", effort: "medium" },
-    { provider: "gemini", model: "gemini-3.8-flash", effort: "medium" },
   ],
-  // Acts step by step with a picture each turn: most of the tokens, so a mid-price model.
+  // Acts step by step with a picture each turn: most of the tokens, so a mid-price model that sees.
   actor: [
+    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
+    { provider: CI, model: "claude-sonnet-5", effort: "medium" },
+    { provider: CI, model: "gemini-3.8-flash", effort: "medium" },
+    { provider: CI, model: "gpt-5.6-terra", effort: "medium" },
     { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium" },
-    { provider: "openai", model: "gpt-6.2-sol", effort: "medium" },
-    { provider: "gemini", model: "gemini-3.8-flash", effort: "medium" },
   ],
-  // Confirms the target before anything is sent or paid, and that the task really got done.
+  // Confirms the target before anything is sent, and that the task really got done.
   checker: [
+    { provider: CI, model: "claude-opus-5.5", effort: "medium" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "medium" },
+    { provider: CI, model: "claude-opus-4.8", effort: "medium" },
+    { provider: CI, model: "gpt-5.6-sol", effort: "medium" },
     { provider: "anthropic", model: "claude-opus-5-5", effort: "medium" },
-    { provider: "openai", model: "gpt-6.2-sol", effort: "medium" },
-    { provider: "gemini", model: "gemini-3.8-flash", effort: "medium" },
   ],
   // Writes the short note for the person: the cheapest models.
   summarizer: [
+    { provider: CI, model: "claude-haiku-5.5", effort: "low" },
+    { provider: CI, model: "gpt-5.6-luna", effort: "low" },
+    { provider: CI, model: "deepseek-v4.1-flash", effort: "low" },
+    { provider: CI, model: "claude-sonnet-5.5", effort: "low" },
     { provider: "anthropic", model: "claude-haiku-5-5", effort: "low" },
-    { provider: "openai", model: "gpt-6-luna", effort: "low" },
-    { provider: "gemini", model: "gemini-3.5-flash-lite", effort: "low" },
   ],
 };
 
 /** US dollars per million tokens. Cache writes cost 1.25x input unless listed. */
 export interface Price { input: number; output: number; cache_read?: number; cache_write?: number }
 
+// List prices; CheaperInference charges at or below list, so this never undercharges. Its own
+// catalog prices are used instead when its model list includes them.
 export const DEFAULT_PRICES: Record<string, Price> = {
+  "claude-fable-5-2": { input: 8, output: 40, cache_read: 0.2 },
+  "claude-opus-5": { input: 5, output: 25, cache_read: 0.5 },
+  "claude-opus-4-8": { input: 5, output: 25, cache_read: 0.5 },
+  "claude-sonnet-5": { input: 2, output: 10, cache_read: 0.2 },
+  "gpt-5.6-sol": { input: 4, output: 20, cache_read: 0.4 },
+  "gpt-5.6-terra": { input: 2, output: 12, cache_read: 0.2 },
+  "gpt-5.6-luna": { input: 0.2, output: 1.2, cache_read: 0.02 },
+  "deepseek-v4.1-flash": { input: 0.15, output: 0.6, cache_read: 0.015 },
   "claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2 },
   "claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.1 },
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cache_read: 0.01 },
@@ -50,8 +76,11 @@ export const DEFAULT_PRICES: Record<string, Price> = {
 /** Unknown models are priced like the most expensive one, so a missing price never undercharges. */
 const FALLBACK_PRICE: Price = { input: 10, output: 50, cache_read: 1 };
 
+/** "claude-sonnet-5.5" (CheaperInference) and "claude-sonnet-5-5" (Anthropic) are the same model. */
+const priceKey = (model: string) => (model.startsWith("claude-") ? model.replace(/\./g, "-") : model);
+
 export function costUsd(model: string, u: Usage, prices: Record<string, Price>): number {
-  const p = prices[model] ?? FALLBACK_PRICE;
+  const p = prices[model] ?? prices[priceKey(model)] ?? FALLBACK_PRICE;
   return (
     (u.input * p.input + u.output * p.output + u.cache_read * (p.cache_read ?? p.input * 0.1) + u.cache_write * (p.cache_write ?? p.input * 1.25)) /
     1_000_000
@@ -65,12 +94,34 @@ export class Router {
     readonly prices: Record<string, Price> = DEFAULT_PRICES,
   ) {}
 
-  /** The choices for a role whose provider is set up, best first. */
+  /** The choices for a role whose provider is set up (and lists the model, if it says), best first. */
   choices(role: Role): { choice: ModelChoice; provider: Provider }[] {
     return this.routes[role].flatMap((choice) => {
       const provider = this.providers[choice.provider];
-      return provider ? [{ choice, provider }] : [];
+      if (!provider) return [];
+      const ci = provider instanceof CheapInferenceProvider ? provider : null;
+      if (ci && ci.has(choice.model) === false) return [];
+      return [{ choice, provider }];
     });
+  }
+
+  /** Price of a model: CheaperInference's catalog price if it has one, else the table. */
+  cost(choice: ModelChoice, u: Usage): number {
+    const provider = this.providers[choice.provider];
+    const info = provider instanceof CheapInferenceProvider ? provider.info(choice.model) : undefined;
+    if (info?.input !== undefined && info.output !== undefined) {
+      const table = this.prices[choice.model] ?? this.prices[priceKey(choice.model)];
+      const ratio = table ? info.input / table.input : 1;
+      const p: Price = { input: info.input, output: info.output, cache_read: table?.cache_read !== undefined ? table.cache_read * ratio : undefined };
+      return costUsd(choice.model, u, { [choice.model]: p });
+    }
+    return costUsd(choice.model, u, this.prices);
+  }
+
+  /** Loads CheaperInference's model list (best effort) before a task. */
+  async prepare(): Promise<void> {
+    const ci = this.providers.cheapinference;
+    if (ci instanceof CheapInferenceProvider) await ci.refresh().catch(() => {});
   }
 
   get ready(): boolean {

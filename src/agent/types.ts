@@ -9,7 +9,7 @@ export type Part = { type: "text"; text: string } | { type: "image"; mime: strin
 
 export type Role = "planner" | "actor" | "checker" | "summarizer";
 export type Effort = "low" | "medium" | "high";
-export type ProviderName = "anthropic" | "openai" | "gemini";
+export type ProviderName = "cheapinference" | "anthropic" | "openai" | "gemini";
 
 export interface ModelChoice {
   provider: ProviderName;

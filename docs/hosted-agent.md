@@ -6,17 +6,28 @@ runs it on their computer through the same MCP path outside AI apps use, with it
 
 ## Roles and models (src/agent/router.ts)
 
-| Role | Does | Default models, in order |
-|---|---|---|
-| planner | one plan per task: steps, exact targets, risky actions, success criteria | claude-opus-5-5, gpt-6.2-sol, gemini-3.8-flash |
-| actor | acts step by step with a screenshot each turn | claude-sonnet-5-5, gpt-6.2-sol, gemini-3.8-flash |
-| checker | confirms the target before anything is sent/paid/deleted/published/submitted, and confirms "done" | claude-opus-5-5, gpt-6.2-sol, gemini-3.8-flash |
-| summarizer | short note to the person | claude-haiku-5-5, gpt-6-luna, gemini-3.5-flash-lite |
+CheaperInference (`CHEAP_INFERENCE` = its ci_live_ key) is the first choice for every role. Every
+request carries `zdr: true` (zero data retention), because screenshots of the person's computer
+go through it. Claude models use its Anthropic-compatible Messages endpoint; others its Chat
+Completions endpoint. Its model list (`GET /v1/models?zdr=true`, refreshed hourly) decides which
+of the choices below exist; unlisted ones are skipped. Its catalog prices are used when listed,
+otherwise list prices (it never charges above list).
 
-A provider is used only if its key is set: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
-If a call fails or the model declines, the next one in the list is tried. Change the lists with
-`AGENT_MODELS_JSON` and prices with `AGENT_PRICES_JSON` (US dollars per million tokens). Gemini
-prices in the defaults are placeholders until checked against Google's price page.
+| Role | Does | Order |
+|---|---|---|
+| planner | one plan per task: steps, exact targets, risky actions, success criteria | CI claude-opus-5.5, claude-sonnet-5.5, claude-opus-4.8, gpt-5.6-sol; direct claude-opus-5-5 |
+| actor | acts step by step with a screenshot each turn | CI claude-sonnet-5.5, claude-sonnet-5, gemini-3.8-flash, gpt-5.6-terra; direct claude-sonnet-5-5 |
+| checker | confirms the target before anything is sent/paid/deleted/published/submitted, and confirms "done" | same as planner |
+| summarizer | short note to the person | CI claude-haiku-5.5, gpt-5.6-luna, deepseek-v4.1-flash, claude-sonnet-5.5; direct claude-haiku-5-5 |
+
+Direct Anthropic (`ANTHROPIC_API_KEY`) is the last resort when set. Direct OpenAI is not in the
+defaults: OpenAI calls have to come from one fixed IP through a proxy, which this server doesn't
+have. If a call fails or the model declines, the next choice is tried. Change the lists with
+`AGENT_MODELS_JSON` and prices with `AGENT_PRICES_JSON` (US dollars per million tokens).
+
+CheaperInference refuses requests over 4.5 MB (and its image uploads are off under zero
+retention), so before the actor's conversation passes `AGENT_MAX_REQUEST_BYTES` (3.2 MB) it
+starts over from a recap of the steps so far and the latest screen.
 
 ## The send check
 

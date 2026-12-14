@@ -47,6 +47,9 @@ const Env = z.object({
   CORS_ORIGINS: z.string().default("https://person.ai,https://www.person.ai"),
   LOG_LEVEL: z.string().default("info"),
   // ---- Hosted agent ("the brain"). Each provider is used only if its key is set.
+  /** CheaperInference key (ci_live_...): the first choice for every role. */
+  CHEAP_INFERENCE: z.string().optional(),
+  CHEAP_INFERENCE_BASE_URL: z.string().url().default("https://api.cheaperinference.com"),
   ANTHROPIC_API_KEY: z.string().optional(),
   OPENAI_API_KEY: z.string().optional(),
   GEMINI_API_KEY: z.string().optional(),
@@ -60,6 +63,8 @@ const Env = z.object({
   /** Customer price = model cost x this. */
   CREDIT_MARKUP: z.coerce.number().positive().default(2),
   /** How long a task waits for the person (sign-in, captcha, admin prompt) before it stops. */
+  /** CheaperInference refuses requests over 4.5 MB; stay under with room for text. */
+  AGENT_MAX_REQUEST_BYTES: z.coerce.number().int().positive().default(3_200_000),
   AGENT_ASK_TIMEOUT_S: z.coerce.number().int().positive().default(900),
   /** Credits the test account starts with (test servers only). */
   TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),

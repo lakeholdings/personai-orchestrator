@@ -25,12 +25,23 @@ const usageOf = (u: Anthropic.Beta.BetaUsage): Usage => ({
   cache_write: u.cache_creation_input_tokens ?? 0,
 });
 
-export class AnthropicProvider implements Provider {
-  readonly name = "anthropic" as const;
-  private client: Anthropic;
+export interface AnthropicOptions {
+  /** Another Anthropic-compatible endpoint (e.g. CheaperInference). */
+  baseURL?: string;
+  /** Extra body fields, e.g. {zdr: true}. */
+  extraBody?: Record<string, unknown>;
+  /** Anthropic's own server-side refusal fallbacks (direct API only). */
+  serverFallbacks?: boolean;
+}
 
-  constructor(apiKey: string, client?: Anthropic) {
-    this.client = client ?? new Anthropic({ apiKey, maxRetries: 2, timeout: 5 * 60_000 });
+export class AnthropicProvider implements Provider {
+  readonly name: Provider["name"] = "anthropic";
+  private client: Anthropic;
+  private opts: AnthropicOptions;
+
+  constructor(apiKey: string, client?: Anthropic, opts: AnthropicOptions = {}) {
+    this.opts = { serverFallbacks: true, ...opts };
+    this.client = client ?? new Anthropic({ apiKey, maxRetries: 2, timeout: 5 * 60_000, ...(opts.baseURL ? { baseURL: opts.baseURL } : {}) });
   }
 
   private create(choice: ModelChoice, body: { system: string; messages: Msg[]; tools?: Anthropic.Beta.BetaTool[]; max_tokens: number }, signal?: AbortSignal) {
@@ -44,7 +55,8 @@ export class AnthropicProvider implements Provider {
         cache_control: { type: "ephemeral" },
         output_config: { effort: choice.effort ?? "medium" },
         // Server-side fallbacks exist for these models only (Haiku has none).
-        ...(FALLBACK_MODELS.test(choice.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : {}),
+        ...(this.opts.serverFallbacks && FALLBACK_MODELS.test(choice.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : {}),
+        ...this.opts.extraBody,
       } as Anthropic.Beta.MessageCreateParamsNonStreaming,
       { signal },
     );

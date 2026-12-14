@@ -28,7 +28,7 @@ export async function taskRoutes(app: FastifyInstance, ctx: Ctx, agent: AgentSer
 
     r.get("/v1/credits", async (req) => ({ balance: Math.floor((await creditBalance(ctx.db, req.user!.account_id)) * 100) / 100 }));
 
-    r.get("/v1/agent", async () => ({
+    r.get("/v1/agent", async () => (await agent.router.prepare(), {
       ready: agent.router.ready,
       roles: Object.fromEntries(
         (["planner", "actor", "checker", "summarizer"] as const).map((role) => [role, agent.router.choices(role).map((c) => c.choice.model)]),
@@ -40,6 +40,7 @@ export async function taskRoutes(app: FastifyInstance, ctx: Ctx, agent: AgentSer
       if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
       const d = await deviceById(ctx.db, b.data.device_id);
       if (!d || d.account_id !== req.user!.account_id) return reply.code(404).send({ error: "not_found", message: "No such computer." });
+      await agent.router.prepare();
       if (!agent.router.ready) {
         return reply.code(503).send({ error: "agent_not_ready", message: "The assistant has no AI model keys set up yet." });
       }

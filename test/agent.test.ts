@@ -5,6 +5,7 @@ import { costUsd, Router } from "../src/agent/router.js";
 import { creditBalance, grantCredits } from "../src/agent/store.js";
 import { AnthropicProvider } from "../src/agent/providers/anthropic.js";
 import { OpenAICompatProvider } from "../src/agent/providers/openaiCompat.js";
+import { CheapInferenceProvider } from "../src/agent/providers/cheapInference.js";
 import { FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "../src/agent/prompts.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, ProviderName, ToolDef, Usage } from "../src/agent/types.js";
 
@@ -77,11 +78,11 @@ let openai: FakeProvider;
 const pcCalls: string[] = [];
 
 beforeAll(async () => {
-  anthropic = new FakeProvider("anthropic", slackScript);
-  openai = new FakeProvider("openai", slackScript);
+  anthropic = new FakeProvider("cheapinference", slackScript);
+  openai = new FakeProvider("anthropic", slackScript);
   h = await startHarness({
     agent: (ctx) =>
-      new AgentService(ctx, new Router({ anthropic, openai }), { maxSteps: 20, maxCreditsPerTask: 300, markup: 2, askTimeoutS: 5 }),
+      new AgentService(ctx, new Router({ cheapinference: anthropic, anthropic: openai }), { maxSteps: 20, maxCreditsPerTask: 300, markup: 2, askTimeoutS: 5, maxRequestBytes: 3_200_000 }),
   });
   user = await seedAccount(h, "acct_agent", 5);
   ({ deviceToken, deviceId } = await linkComputer(h, user));
@@ -159,10 +160,27 @@ describe("hosted agent", () => {
     openai.actorInputs = [];
     const t = await runTask("Send 'running late' in the #design-team Slack channel");
     expect(t.task.status).toBe("done");
-    expect(t.events.some((e) => e.kind === "model_error" && e.data.model === "claude-opus-5-5")).toBe(true);
+    expect(t.events.some((e) => e.kind === "model_error" && e.data.model === "claude-opus-5.5")).toBe(true);
+    expect(t.events.some((e) => e.kind === "model" && e.data.model === "claude-sonnet-5-5")).toBe(true);
     expect(openai.actorInputs.length).toBeGreaterThan(0);
     anthropic.script = slackScript;
     anthropic.onceFail = false;
+  });
+
+  it("starts the conversation over from a recap before it gets too big for the provider", async () => {
+    const limits = (h.agent as any).limits;
+    limits.maxRequestBytes = 20;
+    anthropic.actorInputs = [];
+    let n = 0;
+    anthropic.script = (_turn, input) => slackScript(n++, input); // keeps its place across restarts
+    const t = await runTask("Send 'running late' in the #design-team Slack channel");
+    limits.maxRequestBytes = 3_200_000;
+    anthropic.script = slackScript;
+    expect(t.task.status).toBe("done");
+    expect(t.events.filter((e) => e.kind === "recap").length).toBeGreaterThan(0);
+    // Each restart opens with the task, the progress notes and the latest screen.
+    const restarts = anthropic.actorInputs.filter((i) => i.user?.some((p) => p.type === "text" && p.text.startsWith("Progress so far")));
+    expect(restarts.length).toBeGreaterThan(0);
   });
 
   it("one task per computer, and cancel stops it", async () => {
@@ -224,5 +242,34 @@ describe("agent helpers", () => {
     const msgs = sent[1].messages;
     expect(msgs.at(-2)).toMatchObject({ role: "tool", tool_call_id: "c1" });
     expect(msgs.at(-1)).toMatchObject({ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAA" } }] });
+  });
+
+  it("CheaperInference: zero retention on every request, Claude via Messages, others via Chat, skips unlisted models", async () => {
+    const sentA: any[] = [];
+    const sentO: any[] = [];
+    const claude = new AnthropicProvider("k", { beta: { messages: { create: async (b: any) => (sentA.push(b), { content: [{ type: "text", text: "a" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }) } } } as any,
+      { baseURL: "https://x", extraBody: { zdr: true }, serverFallbacks: false });
+    const other = new OpenAICompatProvider("cheapinference", "k", { chat: { completions: { create: async (b: any) => (sentO.push(b), { choices: [{ message: { content: "o" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) } } } as any,
+      { extraBody: { zdr: true } });
+    const fetchImpl = (async (url: string) => {
+      expect(url).toBe("https://api.cheaperinference.com/v1/models?zdr=true");
+      return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-5.5", pricing: { prompt: "0.0000013", completion: "0.0000065" } }, { id: "gpt-5.6-luna" }] }));
+    }) as typeof fetch;
+    const ci = new CheapInferenceProvider("ci_live_x", undefined, fetchImpl, { claude, other });
+    const r = new Router({ cheapinference: ci });
+    expect(r.choices("actor").length).toBe(4); // list not loaded yet: all CheaperInference choices
+    await r.prepare();
+    expect(r.choices("actor").map((c) => c.choice.model)).toEqual(["claude-sonnet-5.5"]);
+    expect(r.choices("summarizer").map((c) => c.choice.model)).toEqual(["gpt-5.6-luna", "claude-sonnet-5.5"]);
+    expect(r.ready).toBe(true);
+    await ci.once({ provider: "cheapinference", model: "claude-sonnet-5.5" }, "s", [{ type: "text", text: "hi" }], 100);
+    await ci.once({ provider: "cheapinference", model: "gpt-5.6-luna" }, "s", [{ type: "text", text: "hi" }], 100);
+    expect(sentA[0]).toMatchObject({ model: "claude-sonnet-5.5", zdr: true });
+    expect(sentA[0].fallbacks).toBeUndefined();
+    expect(sentO[0]).toMatchObject({ model: "gpt-5.6-luna", zdr: true });
+    // Its catalog price wins: $1.30 / $6.50 per million.
+    expect(r.cost({ provider: "cheapinference", model: "claude-sonnet-5.5" }, { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0 })).toBeCloseTo(7.8, 5);
+    // A model it doesn't price is charged at list price (never under).
+    expect(r.cost({ provider: "cheapinference", model: "gpt-5.6-luna" }, { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0 })).toBeCloseTo(0.2, 5);
   });
 });

@@ -11,7 +11,7 @@
 import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
-import { costUsd, type Router } from "./router.js";
+import type { Router } from "./router.js";
 import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
 
@@ -20,6 +20,8 @@ export interface AgentLimits {
   maxCreditsPerTask: number;
   markup: number;
   askTimeoutS: number;
+  /** Start the actor's conversation over (from a recap) before its pictures pass this many bytes. */
+  maxRequestBytes: number;
 }
 
 export class StopTask extends Error {
@@ -126,7 +128,7 @@ export class TaskRun {
 
   /** Prices a model call, charges it, and stops the task when money runs out. */
   private async charge(role: Role, choice: ModelChoice, usage: Usage) {
-    const usd = costUsd(choice.model, usage, this.router.prices);
+    const usd = this.router.cost(choice, usage);
     const credits = Math.round(usd * this.limits.markup * 100 * 10_000) / 10_000;
     this.spent += credits;
     await chargeModelUse(this.ctx.db, { account_id: this.task.account_id, task_id: this.task.id, credits, cost_usd: usd, model: choice.model });
@@ -185,6 +187,7 @@ export class TaskRun {
     let actorSummary = "";
     try {
       await updateTask(this.ctx.db, this.task.id, { status: "running" });
+      await this.router.prepare();
       await this.event("started", {});
       await this.computer.open();
       await this.event("connected", { tools: this.computer.tools.length });
@@ -260,6 +263,10 @@ export class TaskRun {
     ];
 
     let pending: { results?: ToolResult[]; user?: Part[] } = { user: opening() };
+    // Pictures already in this conversation. Some providers cap a request's size (CheaperInference:
+    // 4.5 MB), so past the budget the conversation starts over from a recap and the latest screen.
+    let sessionBytes = 0;
+    const picBytes = (parts: Part[]) => parts.reduce((n, p) => n + (p.type === "image" ? p.data.length : p.type === "text" ? p.text.length : 0), 0);
     for (;;) {
       this.checkAlive();
       if (this.steps >= this.limits.maxSteps) throw new StopTask("failed", `Stopped after ${this.limits.maxSteps} steps without finishing.`);
@@ -270,7 +277,9 @@ export class TaskRun {
       while (!turn) {
         const c = choices[ci];
         if (!c) throw new StopTask("failed", "No AI model could continue the task.");
+        if (!session) sessionBytes = 0;
         session ??= c.provider.actor(c.choice, system, tools, this.signal);
+        sessionBytes += picBytes([...(pending.user ?? []), ...(pending.results ?? []).flatMap((r) => r.parts)]);
         try {
           turn = await session.next(pending);
           await this.charge("actor", c.choice, turn.usage);
@@ -307,6 +316,15 @@ export class TaskRun {
       }
       await updateTask(this.ctx.db, this.task.id, { steps: this.steps });
       pending = { results };
+      const incoming = picBytes(results.flatMap((r) => r.parts));
+      if (sessionBytes + incoming > this.limits.maxRequestBytes) {
+        const latest = imagesOf(results.flatMap((r) => r.parts));
+        firstScreen = latest.length ? latest.slice(-1) : await this.screenshot();
+        notes.push(`(last step's result: ${textOf(results.flatMap((r) => r.parts)).slice(0, 200)})`);
+        session = null;
+        pending = { user: opening() };
+        await this.event("recap", { reason: "conversation size" });
+      }
     }
   }
 
@@ -341,6 +359,7 @@ export class TaskRun {
         const state = String(w?.state ?? (w?.task as { state?: string } | undefined)?.state ?? "");
         if (state && state !== "waiting_for_you") {
           await updateTask(this.ctx.db, this.task.id, { status: "running" });
+      await this.router.prepare();
           return { parts: [{ type: "text", text: "The person is done. Take a screenshot and carry on." }], is_error: false };
         }
       }
