@@ -20,7 +20,7 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
   if (!token) return;
   const want = sha256Hex(token);
 
-  app.get<{ Querystring: { tasks?: string; calls?: string } }>("/admin/diagnostics", async (req, reply) => {
+  app.get<{ Querystring: { tasks?: string; calls?: string; usage?: string; hours?: string } }>("/admin/diagnostics", async (req, reply) => {
     const limited = await ctx.limiter.take(`admindiag:${req.ip}`, 60);
     if (limited) return reply.code(429).send({ error: "rate_limited" });
     const given = bearer(req.headers.authorization);
@@ -28,6 +28,8 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
 
     const nTasks = Math.min(30, Number(req.query.tasks ?? 8) || 8);
     const nCalls = Math.min(200, Number(req.query.calls ?? 120) || 120);
+    const nUsage = Math.min(2000, Number(req.query.usage ?? 300) || 300);
+    const hours = Math.min(24 * 14, Number(req.query.hours ?? 24) || 24);
 
     const keys = await ctx.db.query<{ id: string; name: string; device_id: string }>(`select id, name, device_id from api_keys`);
     const keyInfo = new Map(keys.rows.map((k) => [k.id, k]));
@@ -65,6 +67,15 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
           }
         : null,
       tasks: await Promise.all(tasks.map(async (t) => ({ ...toWireTask(t), events: (await eventsFor(ctx.db, t.id)).slice(-150) }))),
+      // Kept in the database, so calls from before a restart or redeploy show up here too
+      // (mcp_calls above is in memory). Names, outcomes and timings only.
+      usage_events: (
+        await ctx.db.query<{ at: Date; kind: string; tool: string | null; outcome: string | null; duration_ms: number | null; bytes_in: number; bytes_out: number; client: string | null; key_id: string | null; device_id: string | null }>(
+          `select at, kind, tool, outcome, duration_ms, bytes_in, bytes_out, client, key_id, device_id from usage_events
+            where at > now() - make_interval(hours => $2::int) order by id desc limit $1`,
+          [nUsage, hours],
+        ).catch(() => ({ rows: [] }))
+      ).rows.map((u) => ({ ...u, at: u.at instanceof Date ? u.at.toISOString() : u.at, key_name: u.key_id ? keyInfo.get(u.key_id)?.name ?? null : null })),
       approvals: (
         await ctx.db.query<{ id: string; kind: string; category: string | null; state: string; created_at: Date; client: string | null }>(
           `select id, kind, category, state, created_at, client from approvals order by created_at desc limit 20`,

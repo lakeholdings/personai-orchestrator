@@ -73,6 +73,7 @@ describe("approvals (are you sure? / admin)", () => {
     expect(r.devices.length).toBeGreaterThan(0);
     expect(r.approvals.map((a: { id: string }) => a.id)).toContain("apr_test0001");
     expect(Array.isArray(r.mcp_calls)).toBe(true);
+    expect(Array.isArray(r.usage_events)).toBe(true);
     expect(JSON.stringify(r)).not.toContain("/9j/AAAA");
   });
 });
