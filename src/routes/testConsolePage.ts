@@ -221,3 +221,40 @@ setInterval(loadDevices, 5000);
 </script>
 </body>
 </html>`;
+
+/** Sign-in page for a test server in the cloud (TEST_CONSOLE_PASSWORD set). */
+export const TEST_LOGIN_HTML = String.raw`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>person.ai test server: sign in</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:#1d1b19; background:#faf8f6; }
+  form { background:#fff; border:1px solid #e6e1dc; border-radius:12px; padding:28px; width:340px; display:grid; gap:12px; }
+  .brand { display:flex; align-items:center; gap:8px; font-weight:600; } .brand i { width:12px; height:12px; border-radius:50%; background:#f2674a; display:inline-block; }
+  p { margin:0; color:#6b6560; font-size:14px; }
+  input { font:inherit; padding:9px 11px; border:1px solid #e6e1dc; border-radius:8px; }
+  button { font:inherit; padding:9px 14px; border-radius:8px; border:0; background:#1d1b19; color:#fff; cursor:pointer; }
+  .err { color:#c0392b; font-size:14px; min-height:20px; }
+</style>
+</head>
+<body>
+<form id="f">
+  <div class="brand"><i></i>person.ai test server</div>
+  <p>Enter the test console password. It's TEST_CONSOLE_PASSWORD in Render, under personai-test, Environment.</p>
+  <input id="pw" type="password" placeholder="Password" autocomplete="current-password" autofocus>
+  <button>Sign in</button>
+  <div id="err" class="err"></div>
+</form>
+<script>
+document.getElementById("f").onsubmit = async (e) => {
+  e.preventDefault();
+  const r = await fetch("/test/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: document.getElementById("pw").value.trim() }) });
+  if (r.ok) { location.reload(); return; }
+  const j = await r.json().catch(() => ({}));
+  document.getElementById("err").textContent = j.message || "Couldn't sign in.";
+};
+</script>
+</body>
+</html>`;

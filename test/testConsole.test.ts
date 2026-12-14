@@ -32,12 +32,21 @@ describe("test console (local test server only)", () => {
     try {
       const none = await fetch(`${cloud.base}/test`);
       expect(none.status).toBe(401);
-      expect(none.headers.get("www-authenticate")).toContain("Basic");
-      const basic = (p: string) => ({ authorization: "Basic " + Buffer.from(`any:${p}`).toString("base64") });
-      expect((await fetch(`${cloud.base}/test`, { headers: basic("wrong-password-wrong-password") })).status).toBe(401);
-      expect((await fetch(`${cloud.base}/test`, { headers: basic(pw) })).status).toBe(200);
+      expect(await none.text()).toContain("Sign in");
       expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST" })).status).toBe(401);
-      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: basic(pw) })).status).toBe(200);
+      const login = (password: string) =>
+        fetch(`${cloud.base}/test/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password }) });
+      expect((await login("wrong-password-wrong-password")).status).toBe(401);
+      const ok = await login(pw);
+      expect(ok.status).toBe(200);
+      const cookie = ok.headers.get("set-cookie")!.split(";")[0]!;
+      expect(ok.headers.get("set-cookie")).toContain("HttpOnly");
+      expect((await fetch(`${cloud.base}/test`, { headers: { cookie } })).status).toBe(200);
+      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: { cookie } })).status).toBe(200);
+      expect((await fetch(`${cloud.base}/test`, { headers: { cookie: "pai_test_console=" + "0".repeat(64) } })).status).toBe(401);
+      // HTTP Basic still works for scripts.
+      const basic = "Basic " + Buffer.from(`any:${pw}`).toString("base64");
+      expect((await fetch(`${cloud.base}/test`, { headers: { authorization: basic } })).status).toBe(200);
     } finally {
       await cloud.close();
     }

@@ -11,7 +11,7 @@ import type { Ctx } from "../context.js";
 import { safeEqualHex, sha256Hex } from "../util/crypto.js";
 import { getAccount, setEntitlements, upsertAccount } from "../store/accounts.js";
 import { mintUserToken } from "../store/userTokens.js";
-import { TEST_CONSOLE_HTML } from "./testConsolePage.js";
+import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
 
@@ -24,30 +24,59 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
   if (!ctx.config.TEST_MODE) return;
 
   const pw = ctx.config.TEST_CONSOLE_PASSWORD;
-  const passwordOk = (req: FastifyRequest) => {
+  // Signed-in browsers carry this cookie: a hash of the password, so changing the password signs everyone out.
+  const COOKIE = "pai_test_console";
+  const cookieValue = pw ? sha256Hex(`test-console|${pw}`) : "";
+
+  const cookieOk = (req: FastifyRequest) => {
+    if (!pw) return false;
+    for (const part of (req.headers.cookie ?? "").split(";")) {
+      const [k, v] = part.trim().split("=");
+      if (k === COOKIE && v && safeEqualHex(v, cookieValue)) return true;
+    }
+    return false;
+  };
+  const basicOk = (req: FastifyRequest) => {
     const h = req.headers.authorization ?? "";
     if (!pw || !h.startsWith("Basic ")) return false;
     const decoded = Buffer.from(h.slice(6), "base64").toString("utf8");
-    const given = decoded.slice(decoded.indexOf(":") + 1);
-    return safeEqualHex(sha256Hex(given), sha256Hex(pw));
+    return safeEqualHex(sha256Hex(decoded.slice(decoded.indexOf(":") + 1)), sha256Hex(pw));
   };
-  const onlyLocal = async (req: FastifyRequest, reply: FastifyReply) => {
-    if (local(req) && !pw) return;
-    if (passwordOk(req)) return;
+  const allowed = (req: FastifyRequest) => (local(req) && !pw) || cookieOk(req) || basicOk(req);
+
+  /** Pages: show the sign-in form. */
+  const pageGuard = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (allowed(req)) return;
     if (!pw) return reply.code(403).send({ error: "forbidden", message: "The test console only answers this computer." });
-    const limited = await ctx.limiter.take(`testconsole:${req.ip}`, 30);
-    if (limited) return reply.code(429).header("retry-after", limited).send({ error: "rate_limited" });
-    return reply.code(401).header("www-authenticate", 'Basic realm="person.ai test server", charset="UTF-8"').send({ error: "password_required" });
+    return reply.code(401).header("content-type", "text/html; charset=utf-8").header("cache-control", "no-store").send(TEST_LOGIN_HTML);
+  };
+  /** API calls: a plain 401. */
+  const apiGuard = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (allowed(req)) return;
+    if (!pw) return reply.code(403).send({ error: "forbidden", message: "The test console only answers this computer." });
+    return reply.code(401).send({ error: "password_required" });
   };
 
-  app.get("/", { preHandler: onlyLocal }, async (_req, reply) => reply.redirect("/test"));
+  app.post("/test/login", async (req, reply) => {
+    if (!pw) return reply.code(404).send({ error: "not_found" });
+    const limited = await ctx.limiter.take(`testlogin:${req.ip}`, 10);
+    if (limited) return reply.code(429).header("retry-after", limited).send({ error: "rate_limited", message: "Too many tries. Wait a minute." });
+    const given = String((req.body as { password?: unknown } | null)?.password ?? "");
+    if (!safeEqualHex(sha256Hex(given), sha256Hex(pw))) return reply.code(401).send({ error: "wrong_password", message: "That isn't the password." });
+    const secure = req.protocol === "https" ? "; Secure" : "";
+    return reply
+      .header("set-cookie", `${COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${secure}`)
+      .send({ ok: true });
+  });
 
-  app.get("/test", { preHandler: onlyLocal }, async (_req, reply) =>
+  app.get("/", { preHandler: pageGuard }, async (_req, reply) => reply.redirect("/test"));
+
+  app.get("/test", { preHandler: pageGuard }, async (_req, reply) =>
     reply.header("content-type", "text/html; charset=utf-8").header("cache-control", "no-store").send(TEST_CONSOLE_HTML),
   );
 
   /** Makes sure the test account exists with an active plan, and signs the console in as it. */
-  app.post("/test/api/session", { preHandler: onlyLocal }, async () => {
+  app.post("/test/api/session", { preHandler: apiGuard }, async () => {
     if (!(await getAccount(ctx.db, TEST_ACCOUNT))) {
       await upsertAccount(ctx.db, {
         id: TEST_ACCOUNT, email: "test@person.ai.local", display_name: "Local test", status: "active", stripe_customer_id: null,
