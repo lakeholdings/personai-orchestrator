@@ -1,3 +1,4 @@
+import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { json, linkComputer, startHarness, type Harness } from "./helpers.js";
 import { loadConfig } from "../src/config.js";
@@ -76,5 +77,29 @@ describe("test console (local test server only)", () => {
     expect(() =>
       loadConfig({ NODE_ENV: "production", TEST_MODE: "1", DATABASE_URL: "x", INTERNAL_SECRET_REPLIT_TO_ORCH: "x".repeat(32) }),
     ).toThrow(/TEST_MODE/);
+  });
+});
+
+describe("test console diagnostics", () => {
+  it("shows when a computer last checked in and tried the relay", async () => {
+    const h3 = await startHarness({ env: { TEST_MODE: "1" } });
+    try {
+      const s = await (await fetch(`${h3.base}/test/api/session`, { method: "POST" })).json();
+      const pc = await linkComputer(h3, s.token, "Diag PC");
+      await json(h3, "GET", "/v1/device/state", undefined, pc.deviceToken);
+      const status = await new Promise<number>((resolve) => {
+        const ws = new WebSocket(`${h3.wsBase}/device`, { headers: { authorization: "Bearer pdt_nope" } });
+        ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        ws.on("open", () => resolve(101));
+        ws.on("error", () => {});
+      });
+      expect(status).toBe(401);
+      const g = await (await fetch(`${h3.base}/test/api/diagnostics`)).json();
+      expect(g.relay_url).toContain("/device");
+      expect(g.devices[pc.deviceId].state_at).toBeTruthy();
+      expect(g.relay_rejected[0].reason).toContain("unknown");
+    } finally {
+      await h3.close();
+    }
   });
 });

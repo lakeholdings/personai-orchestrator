@@ -35,7 +35,7 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><div class="dot"></div><b>person.ai</b><span>local test server</span></header>
+<header><div class="dot"></div><b>person.ai</b><span>test server</span></header>
 <main>
   <section>
     <h2>1. Connect your PC</h2>
@@ -57,6 +57,7 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
     <h2>2. Your computers <small id="refreshed"></small></h2>
     <p class="hint">Online means the app has an open connection to this server.</p>
     <table><thead><tr><th>Computer</th><th>Status</th><th>App</th><th>Keys</th><th></th></tr></thead><tbody id="devices"><tr><td colspan="5">Loading…</td></tr></tbody></table>
+    <p class="hint" id="diag" style="margin-top:12px"></p>
   </section>
 
   <section>
@@ -104,6 +105,12 @@ async function api(method, path, body) {
 }
 
 function show(el, text, good) { el.textContent = text; el.className = "msg " + (good ? "ok" : "bad"); }
+function ago(iso) { const s = Math.round((Date.now() - Date.parse(iso)) / 1000); return s < 60 ? s + "s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago"; }
+function why(x) {
+  if (!x || !x.state_at) return "The app hasn't checked in since this server started. Is it running, and pointed at this server?";
+  if (!x.relay_at) return "The app checked in " + ago(x.state_at) + " but hasn't opened its connection yet.";
+  return "Last connection " + ago(x.relay_at) + ": " + x.relay_result + ". App checked in " + ago(x.state_at) + ".";
+}
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" })[c]); }
 
 $("approve").onclick = async () => {
@@ -115,17 +122,23 @@ $("approve").onclick = async () => {
 };
 
 async function loadDevices() {
-  const [d, k] = await Promise.all([api("GET", "/v1/devices"), api("GET", "/v1/keys")]);
+  const [d, k, g] = await Promise.all([api("GET", "/v1/devices"), api("GET", "/v1/keys"), fetch("/test/api/diagnostics").then((r) => r.json()).catch(() => null)]);
+  const dg = (g && g.devices) || {};
   const keys = (k.data && k.data.keys) || [];
   const rows = ((d.data && d.data.devices) || []).map((x) => {
     const n = keys.filter((y) => y.device_id === x.id && !y.revoked_at).length;
     return "<tr><td><b>" + esc(x.name) + "</b><br><small style='color:var(--muted)'>" + esc(x.id) + "</small></td>" +
-      "<td><span class='pill " + (x.online ? "on" : "") + "'><i></i>" + (x.online ? "Online" : "Offline") + "</span></td>" +
+      "<td><span class='pill " + (x.online ? "on" : "") + "'><i></i>" + (x.online ? "Online" : "Offline") + "</span>" + (x.online ? "" : "<br><small style='color:var(--muted)'>" + esc(why(dg[x.id])) + "</small>") + "</td>" +
       "<td>" + esc(x.app_version || "?") + "</td><td>" + n + "</td>" +
       "<td><button class='ghost' data-dev='" + esc(x.id) + "' data-name='" + esc(x.name) + "'>Create key</button></td></tr>";
   });
   $("devices").innerHTML = rows.length ? rows.join("") : "<tr><td colspan='5'>No computers yet. Do step 1.</td></tr>";
   $("refreshed").textContent = "updated " + new Date().toLocaleTimeString();
+  if (g) {
+    const rej = (g.relay_rejected || [])[0];
+    $("diag").innerHTML = "The app is told to connect to <code>" + esc(g.relay_url) + "</code>." +
+      (rej ? " Last refused connection: " + esc(rej.reason) + ", " + esc(ago(rej.at)) + "." : "");
+  }
   for (const b of document.querySelectorAll("button[data-dev]")) b.onclick = () => createKey(b.dataset.dev, b.dataset.name);
 }
 

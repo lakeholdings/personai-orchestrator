@@ -11,6 +11,7 @@ import type { Ctx } from "../context.js";
 import { safeEqualHex, sha256Hex } from "../util/crypto.js";
 import { getAccount, setEntitlements, upsertAccount } from "../store/accounts.js";
 import { mintUserToken } from "../store/userTokens.js";
+import { diag } from "../diag.js";
 import { TEST_CONSOLE_HTML, TEST_LOGIN_HTML } from "./testConsolePage.js";
 
 export const TEST_ACCOUNT = "acct_localtest";
@@ -96,7 +97,14 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
       expires_at: t.expires_at,
       account_id: TEST_ACCOUNT,
       backend_url: ctx.config.PUBLIC_API_URL,
+      relay_url: ctx.config.RELAY_PUBLIC_URL,
       mcp_url: ctx.config.MCP_PUBLIC_URL,
     };
   });
+
+  /** Why a computer is offline: when it last fetched its state and tried the relay. */
+  app.get("/test/api/diagnostics", { preHandler: apiGuard }, async () => ({
+    relay_url: ctx.config.RELAY_PUBLIC_URL,
+    ...diag.snapshot(),
+  }));
 }

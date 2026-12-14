@@ -10,6 +10,7 @@ import { createKey, keysForDevice, revokeKey } from "../store/keys.js";
 import { notificationsFor } from "../store/notifications.js";
 import { ReplitUnavailable } from "../replit/client.js";
 import { appBlockFor } from "./releases.js";
+import { diag } from "../diag.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -67,6 +68,7 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
 
   app.get("/v1/device/state", { preHandler: auth }, async (req, reply) => {
     const d = req.device!;
+    diag.stateFetched(d.id);
     const account = await getAccount(ctx.db, d.account_id);
     if (!account || account.status === "deleted") return reply.code(401).send({ error: "unlinked" });
     const state: DeviceState = {
