@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import type { FastifyInstance } from "fastify";
 import { loadConfig, type Config } from "../src/config.js";
-import { createPool, migrate, type Db } from "../src/db/pool.js";
+import { openDb, migrate, type Db } from "../src/db/pool.js";
 import { LocalBus, type Bus } from "../src/relay/bus.js";
 import { RelayHub } from "../src/relay/hub.js";
 import { Meter } from "../src/metering/meter.js";
@@ -17,7 +17,7 @@ export const REDIS_URL = process.env.TEST_REDIS_URL ?? "redis://localhost:6379/1
 export const SECRET = "test-secret-replit-to-orch-0123456789abcdef";
 
 export async function freshDb(): Promise<Db> {
-  const db = createPool(DB_URL);
+  const db = await openDb(DB_URL);
   await db.query("drop schema if exists public cascade; create schema public;");
   await migrate(db);
   return db;

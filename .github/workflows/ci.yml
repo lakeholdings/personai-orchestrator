@@ -29,4 +29,9 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://pai:pai@localhost:5432/pai_test
           TEST_REDIS_URL: redis://localhost:6379/15
+      - name: Tests again on the built-in database (the local test server's)
+        run: npm test
+        env:
+          TEST_DATABASE_URL: pglite:memory
+          TEST_REDIS_URL: redis://localhost:6379/15
       - run: npm audit --omit=dev --audit-level=high

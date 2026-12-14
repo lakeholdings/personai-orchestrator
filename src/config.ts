@@ -35,6 +35,8 @@ const Env = z.object({
   ROLLOUT_PAUSE_AFTER_FAILURES: z.coerce.number().int().min(1).default(3),
   // After a release changes, connected PCs are told to re-read their state at random within this window.
   RELEASE_BROADCAST_SPREAD_MS: z.coerce.number().int().min(0).default(60_000),
+  /** Local test server only: a test console at /test that stands in for the website. Refused in production. */
+  TEST_MODE: z.enum(["0", "1"]).default("0").transform((v) => v === "1"),
   /** Seconds an AI request waits for the computer's answer. */
   MCP_REPLY_TIMEOUT_S: z.coerce.number().int().positive().default(120),
   /** Requests per minute allowed per key (burst = the same number). */
@@ -54,5 +56,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`Invalid configuration: ${names}`);
   }
   const c = parsed.data;
+  if (c.TEST_MODE && c.NODE_ENV === "production") throw new Error("TEST_MODE can't be used in production");
   return { ...c, INSTANCE_ID: c.INSTANCE_ID ?? `inst_${Math.random().toString(36).slice(2, 10)}` };
 }

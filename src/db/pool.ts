@@ -7,6 +7,15 @@ export function createPool(url: string): Db {
   return new pg.Pool({ connectionString: url, max: 20, idleTimeoutMillis: 30_000 });
 }
 
+/** A real Postgres pool, or the in-process one (pglite:...) for the local test server. */
+export async function openDb(url: string): Promise<Db> {
+  if (url.startsWith("pglite:")) {
+    const { createPglitePool } = await import("./pglite.js");
+    return createPglitePool(url);
+  }
+  return createPool(url);
+}
+
 /** Applies pending migrations under an advisory lock, so two copies starting at once are safe. */
 export async function migrate(db: Db): Promise<string[]> {
   const client = await db.connect();

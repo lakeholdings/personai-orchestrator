@@ -62,3 +62,11 @@ Staging runs on the Gigacluster (server10) at `staging-relay.person.ai`, `stagin
 and `staging-api.person.ai`, behind Nginx Proxy Manager with WebSocket upgrade, 900 s read/send
 timeouts and buffering off. The deploy workflow (GHCR image + Tailscale SSH to the staging VM) is
 added once that VM and its deploy user exist.
+
+## Local test server (Windows, nothing to install)
+
+`scripts/build-test-kit.sh <out>` builds `person.ai-test-server-win-x64.zip`: the orchestrator with
+an in-process Postgres (`DATABASE_URL=pglite:<folder>`), the official Node.js 22 for Windows, and
+launchers. With `TEST_MODE=1` it serves a test console at `/test` that stands in for the website:
+a test account, approving the app's link code, creating MCP keys, and calling tools like an AI.
+`TEST_MODE` is refused in production, and the console only answers 127.0.0.1. See `test-kit/README.txt`.

@@ -1,7 +1,7 @@
 import { Redis } from "ioredis";
 import pino from "pino";
 import { loadConfig } from "./config.js";
-import { createPool, migrate } from "./db/pool.js";
+import { migrate, openDb } from "./db/pool.js";
 import { LocalBus, RedisBus, type Bus } from "./relay/bus.js";
 import { RelayHub } from "./relay/hub.js";
 import { Meter } from "./metering/meter.js";
@@ -15,7 +15,7 @@ const log = pino({
   redact: ["req.headers.authorization", "req.headers.cookie", "req.headers[\"x-pai-signature\"]"],
 });
 
-const db = createPool(config.DATABASE_URL);
+const db = await openDb(config.DATABASE_URL);
 const applied = await migrate(db);
 if (applied.length) log.info({ applied }, "database migrated");
 
