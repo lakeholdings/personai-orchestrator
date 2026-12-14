@@ -3,10 +3,12 @@
  * person.ai website while there is no Replit backend. It makes one test account, approves the
  * desktop app's link code, creates MCP keys and calls the MCP gateway like an outside AI would.
  *
- * It only answers requests from this computer (127.0.0.1 / ::1).
+ * It answers requests from this computer (127.0.0.1 / ::1) only, unless TEST_CONSOLE_PASSWORD is
+ * set (a test server in the cloud): then anyone with the password (HTTP Basic, any user name).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { Ctx } from "../context.js";
+import { safeEqualHex, sha256Hex } from "../util/crypto.js";
 import { getAccount, setEntitlements, upsertAccount } from "../store/accounts.js";
 import { mintUserToken } from "../store/userTokens.js";
 import { TEST_CONSOLE_HTML } from "./testConsolePage.js";
@@ -21,8 +23,21 @@ const local = (req: FastifyRequest) => {
 export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
   if (!ctx.config.TEST_MODE) return;
 
+  const pw = ctx.config.TEST_CONSOLE_PASSWORD;
+  const passwordOk = (req: FastifyRequest) => {
+    const h = req.headers.authorization ?? "";
+    if (!pw || !h.startsWith("Basic ")) return false;
+    const decoded = Buffer.from(h.slice(6), "base64").toString("utf8");
+    const given = decoded.slice(decoded.indexOf(":") + 1);
+    return safeEqualHex(sha256Hex(given), sha256Hex(pw));
+  };
   const onlyLocal = async (req: FastifyRequest, reply: FastifyReply) => {
-    if (!local(req)) return reply.code(403).send({ error: "forbidden", message: "The test console only answers this computer." });
+    if (local(req) && !pw) return;
+    if (passwordOk(req)) return;
+    if (!pw) return reply.code(403).send({ error: "forbidden", message: "The test console only answers this computer." });
+    const limited = await ctx.limiter.take(`testconsole:${req.ip}`, 30);
+    if (limited) return reply.code(429).header("retry-after", limited).send({ error: "rate_limited" });
+    return reply.code(401).header("www-authenticate", 'Basic realm="person.ai test server", charset="UTF-8"').send({ error: "password_required" });
   };
 
   app.get("/", { preHandler: onlyLocal }, async (_req, reply) => reply.redirect("/test"));

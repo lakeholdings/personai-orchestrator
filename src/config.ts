@@ -37,6 +37,8 @@ const Env = z.object({
   RELEASE_BROADCAST_SPREAD_MS: z.coerce.number().int().min(0).default(60_000),
   /** Local test server only: a test console at /test that stands in for the website. Refused in production. */
   TEST_MODE: z.enum(["0", "1"]).default("0").transform((v) => v === "1"),
+  /** Test server in the cloud: lets the test console answer other computers, behind this password. */
+  TEST_CONSOLE_PASSWORD: z.string().min(16).optional(),
   /** Seconds an AI request waits for the computer's answer. */
   MCP_REPLY_TIMEOUT_S: z.coerce.number().int().positive().default(120),
   /** Requests per minute allowed per key (burst = the same number). */
@@ -48,8 +50,25 @@ const Env = z.object({
 
 export type Config = z.infer<typeof Env> & { INSTANCE_ID: string };
 
+/**
+ * One public address for everything (a single-host test server, e.g. Render's RENDER_EXTERNAL_URL):
+ * fills in the API, relay, MCP and link-page addresses that weren't set explicitly.
+ */
+function withBaseUrl(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const base = (env.PUBLIC_BASE_URL || env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+  if (!base) return env;
+  const ws = base.replace(/^http/, "ws");
+  return {
+    ...env,
+    PUBLIC_API_URL: env.PUBLIC_API_URL || base,
+    RELAY_PUBLIC_URL: env.RELAY_PUBLIC_URL || `${ws}/device`,
+    MCP_PUBLIC_URL: env.MCP_PUBLIC_URL || `${base}/mcp`,
+    LINK_PAGE_URL: env.LINK_PAGE_URL || (env.TEST_MODE === "1" ? `${base}/test` : undefined),
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = Env.safeParse(env);
+  const parsed = Env.safeParse(withBaseUrl(env));
   if (!parsed.success) {
     // Name the bad settings, never their values.
     const names = parsed.error.issues.map((i) => i.path.join(".")).join(", ");

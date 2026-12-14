@@ -26,6 +26,36 @@ describe("test console (local test server only)", () => {
     expect((await json(h, "GET", "/v1/devices", undefined, s2.token)).body.devices).toHaveLength(1);
   });
 
+  it("in the cloud, asks for the console password", async () => {
+    const pw = "correct-horse-battery-staple-42";
+    const cloud = await startHarness({ env: { TEST_MODE: "1", TEST_CONSOLE_PASSWORD: pw } });
+    try {
+      const none = await fetch(`${cloud.base}/test`);
+      expect(none.status).toBe(401);
+      expect(none.headers.get("www-authenticate")).toContain("Basic");
+      const basic = (p: string) => ({ authorization: "Basic " + Buffer.from(`any:${p}`).toString("base64") });
+      expect((await fetch(`${cloud.base}/test`, { headers: basic("wrong-password-wrong-password") })).status).toBe(401);
+      expect((await fetch(`${cloud.base}/test`, { headers: basic(pw) })).status).toBe(200);
+      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST" })).status).toBe(401);
+      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: basic(pw) })).status).toBe(200);
+    } finally {
+      await cloud.close();
+    }
+  });
+
+  it("derives every public address from one base URL (Render)", () => {
+    const c = loadConfig({
+      DATABASE_URL: "x", INTERNAL_SECRET_REPLIT_TO_ORCH: "x".repeat(32), TEST_MODE: "1",
+      RENDER_EXTERNAL_URL: "https://personai-test.onrender.com",
+    });
+    expect(c).toMatchObject({
+      PUBLIC_API_URL: "https://personai-test.onrender.com",
+      RELAY_PUBLIC_URL: "wss://personai-test.onrender.com/device",
+      MCP_PUBLIC_URL: "https://personai-test.onrender.com/mcp",
+      LINK_PAGE_URL: "https://personai-test.onrender.com/test",
+    });
+  });
+
   it("doesn't exist unless TEST_MODE is on, and can't be turned on in production", async () => {
     const plain = await startHarness();
     try {

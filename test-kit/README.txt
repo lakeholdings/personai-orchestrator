@@ -8,7 +8,7 @@ Only this PC can reach it.
 
 1. Double-click start-test-server.cmd. A window opens and the test console opens
    in your browser (http://127.0.0.1:8787/test). Keep the window open.
-2. Double-click start-app-on-test-server.cmd. person.ai restarts (minimized to
+2. Double-click start-app-on-test-server.cmd and press Enter (this PC). person.ai restarts (minimized to
    the tray), talking to the test server.
 3. In person.ai, click Connect. Type the code it shows into the test console and
    click Approve.

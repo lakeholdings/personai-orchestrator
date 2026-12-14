@@ -1,0 +1,38 @@
+# TEMPORARY cloud test server (until Gigacluster staging is up): the orchestrator with its test
+# console, on Render. Not production: test console on, one copy, no Redis, free Postgres.
+# Create it in Render: New > Blueprint > this repository. Delete both resources when staging is live.
+services:
+  - type: web
+    name: personai-test
+    runtime: docker
+    plan: starter
+    region: virginia
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /readyz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: development
+      - key: TEST_MODE
+        value: "1"
+      # The test console's password: Render > personai-test > Environment.
+      - key: TEST_CONSOLE_PASSWORD
+        generateValue: true
+      - key: INTERNAL_SECRET_REPLIT_TO_ORCH
+        generateValue: true
+      - key: INTERNAL_SECRET_RELEASES
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: personai-test-db
+          property: connectionString
+      - key: LOG_LEVEL
+        value: info
+
+databases:
+  - name: personai-test-db
+    plan: free
+    region: virginia
+    databaseName: personai
+    user: personai

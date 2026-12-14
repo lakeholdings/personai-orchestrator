@@ -22,6 +22,12 @@ python3 -I -c "import sys,zipfile,shutil; z=zipfile.ZipFile(sys.argv[1]); d=sys.
 for f in ('node.exe','LICENSE'):
     with z.open(n+'/'+f) as s, open(d+'/'+f,'wb') as t: shutil.copyfileobj(s,t)" "$WORK/node.zip" "$KIT/node" "node-$NODE_VER-win-x64"
 
-for f in "$ROOT"/test-kit/*; do sed 's/\r\{0,1\}$/\r/' "$f" > "$KIT/$(basename "$f")"; done
+for f in "$ROOT"/test-kit/*; do [ "$(basename "$f")" = APP-ONLY-README.txt ] && continue; sed 's/\r\{0,1\}$/\r/' "$f" > "$KIT/$(basename "$f")"; done
+# The small kit for the controlled PC when the server runs elsewhere: just the app launchers.
+APPKIT="$WORK/person.ai-app-on-test-server"
+mkdir -p "$APPKIT"
+for f in start-app-on-test-server.cmd start-app-normally.cmd; do sed 's/\r\{0,1\}$/\r/' "$ROOT/test-kit/$f" > "$APPKIT/$f"; done
+sed 's/\r\{0,1\}$/\r/' "$ROOT/test-kit/APP-ONLY-README.txt" > "$APPKIT/README.txt"
+(cd "$WORK" && python3 -I -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', '.', 'person.ai-app-on-test-server')" "$OUT/person.ai-app-on-test-server")
 (cd "$WORK" && python3 -I -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', '.', 'person.ai-test-server')" "$OUT/person.ai-test-server-win-x64")
 echo "$OUT/person.ai-test-server-win-x64.zip"
