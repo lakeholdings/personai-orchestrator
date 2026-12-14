@@ -117,15 +117,19 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
   });
 }
 
+/** 401 challenge that points AI apps at the sign-in metadata (MCP authorization, RFC 9728). */
+const challenge = (ctx: Ctx) =>
+  `Bearer realm="person.ai", resource_metadata="${ctx.config.PUBLIC_API_URL.replace(/\/$/, "")}/.well-known/oauth-protected-resource"`;
+
 async function authKey(ctx: Ctx, req: FastifyRequest, reply: FastifyReply): Promise<KeyAuth | null> {
   const presented = bearer(req.headers.authorization);
   if (!presented) {
-    reply.code(401).header("www-authenticate", 'Bearer realm="person.ai"').send("missing key");
+    reply.code(401).header("www-authenticate", challenge(ctx)).send("missing key");
     return null;
   }
   const c = await checkKey(ctx.db, presented);
   if (!c.ok) {
-    reply.code(401).header("www-authenticate", 'Bearer realm="person.ai"').send(c.reason === "unknown" ? "unknown key" : `key ${c.reason}`);
+    reply.code(401).header("www-authenticate", challenge(ctx)).send(c.reason === "unknown" ? "unknown key" : `key ${c.reason}`);
     return null;
   }
   return c.key;

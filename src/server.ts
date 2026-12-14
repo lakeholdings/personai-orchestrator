@@ -10,13 +10,26 @@ import { relayRoutes } from "./routes/relay.js";
 import { mcpRoutes } from "./mcp/gateway.js";
 import { releaseRoutes } from "./routes/releases.js";
 import { testConsoleRoutes } from "./routes/testConsole.js";
+import { oauthRoutes } from "./oauth/routes.js";
 
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
 export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBaseLogger } = {}): Promise<{ app: FastifyInstance; ctx: Ctx }> {
   // The logger (main.ts) redacts authorization headers and signatures: secrets never reach logs.
+  // Test servers also accept the key inside the MCP address (/mcp/k/<key>) for AI apps that
+  // can't send a header. The key moves into the Authorization header before anything else runs.
+  const keyInUrl = ctx.config.TEST_MODE;
+  const rewriteUrl = (req: { url?: string; headers: Record<string, string | string[] | undefined> }) => {
+    const url = req.url ?? "/";
+    if (!keyInUrl || !url.startsWith("/mcp/k/")) return url;
+    const m = /^\/mcp\/k\/(pai_[A-Za-z0-9]{10,100})(\?.*)?$/.exec(url);
+    if (!m) return "/mcp/k/invalid";
+    req.headers.authorization = `Bearer ${m[1]}`;
+    return `/mcp${m[2] ?? ""}`;
+  };
+  const base = { trustProxy: true, bodyLimit: 1024 * 1024, rewriteUrl };
   const app = (opts.logger
-    ? Fastify({ loggerInstance: opts.logger, trustProxy: true, bodyLimit: 1024 * 1024 })
-    : Fastify({ logger: false, trustProxy: true, bodyLimit: 1024 * 1024 })) as unknown as FastifyInstance;
+    ? Fastify({ ...base, loggerInstance: opts.logger })
+    : Fastify({ ...base, logger: false })) as unknown as FastifyInstance;
   const full: Ctx = { ...ctx, log: app.log };
 
   // Keep the raw body: the internal API's signatures are over the exact bytes.
@@ -62,6 +75,7 @@ export async function buildApp(ctx: Omit<Ctx, "log">, opts: { logger?: FastifyBa
   await app.register(async (a) => mcpRoutes(a, full));
   await app.register(async (a) => releaseRoutes(a, full));
   await app.register(async (a) => testConsoleRoutes(a, full));
+  await app.register(async (a) => oauthRoutes(a, full));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;

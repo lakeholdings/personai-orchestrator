@@ -189,4 +189,37 @@ create table app_update_reports (
 create index app_update_reports_to on app_update_reports(to_version, result);
 `,
   },
+  {
+    id: "003_oauth",
+    sql: `
+-- AI apps that registered themselves (OAuth dynamic client registration).
+create table oauth_clients (
+  client_id text primary key,
+  client_name text,
+  redirect_uris jsonb not null,
+  created_at timestamptz not null default now()
+);
+-- Sign-in codes: hashed, one use, 10 minutes.
+create table oauth_codes (
+  code_sha256 text primary key,
+  client_id text not null references oauth_clients(client_id) on delete cascade,
+  redirect_uri text not null,
+  code_challenge text not null,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  expires_at timestamptz not null,
+  used_at timestamptz
+);
+-- Refresh tokens, hashed; each points at the key it was issued with and is used once.
+create table oauth_refresh (
+  token_sha256 text primary key,
+  client_id text not null references oauth_clients(client_id) on delete cascade,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  key_id text not null,
+  created_at timestamptz not null default now(),
+  revoked_at timestamptz
+);
+`,
+  },
 ];

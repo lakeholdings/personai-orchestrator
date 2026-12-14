@@ -62,7 +62,10 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
 
   <section>
     <h2>3. Connect an AI</h2>
-    <p class="hint">Create a key for a computer, then add it to an AI that speaks MCP. Each key is shown once.</p>
+    <p class="hint"><b>Easiest, with sign-in (no key to copy):</b> in Claude (web or desktop) open Settings, then Connectors, then Add custom connector. In ChatGPT open Settings, then Connectors (developer mode). Paste this server address:</p>
+    <pre id="oauthurl"></pre>
+    <p class="hint">The AI app opens a person.ai page. Type the test password, pick your computer, and click Allow. Claude Code works the same way: <code id="ccoauth"></code>, then type <code>/mcp</code> and pick it to sign in.</p>
+    <p class="hint" style="margin-top:14px"><b>Or with a key</b> (for apps that don't do sign-in): click Create key next to a computer above. Each key is shown once.</p>
     <div id="keyout" class="hint">No key created yet.</div>
   </section>
 
@@ -84,6 +87,9 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
 <script>
 const $ = (id) => document.getElementById(id);
 let session = null;
+const MCP_URL = location.origin + "/mcp";
+$("oauthurl").textContent = MCP_URL;
+$("ccoauth").textContent = "claude mcp add --transport http person-ai-test " + MCP_URL;
 
 async function token() {
   if (!session || Date.parse(session.expires_at) - Date.now() < 60_000) {
@@ -148,11 +154,17 @@ async function createKey(deviceId, name) {
   const key = r.data.key, url = r.data.mcp_url;
   $("trykey").value = key;
   const json = JSON.stringify({ mcpServers: { "person-ai-test": { type: "http", url, headers: { Authorization: "Bearer " + key } } } }, null, 2);
+  const link = url.replace(/\/mcp$/, "/mcp/k/") + key;
+  const h = (t) => "<p class='hint' style='margin-top:14px'>" + t + "</p>";
   $("keyout").innerHTML =
     "<b>Key for " + esc(name) + "</b> (copy it now; it isn't shown again)<pre>" + esc(key) + "</pre>" +
-    "<p class='hint' style='margin-top:14px'>Claude Code, in a terminal on this PC:</p>" +
+    h("<b>Server address</b> and <b>header</b>, for apps that ask for them separately:") +
+    "<pre>" + esc(url) + "\nAuthorization: Bearer " + esc(key) + "</pre>" +
+    h("<b>One link with the key inside</b>, for apps that only take an address. Anyone with this link controls the computer, so keep it private:") +
+    "<pre>" + esc(link) + "</pre>" +
+    h("<b>Claude Code</b>, in a terminal on any computer:") +
     "<pre>claude mcp add --transport http person-ai-test " + esc(url) + " --header \"Authorization: Bearer " + esc(key) + "\"</pre>" +
-    "<p class='hint' style='margin-top:14px'>Other MCP apps that take a JSON config:</p><pre>" + esc(json) + "</pre>";
+    h("<b>Cursor, VS Code, Windsurf and other apps that take a JSON config:</b>") + "<pre>" + esc(json) + "</pre>";
   loadDevices();
 }
 

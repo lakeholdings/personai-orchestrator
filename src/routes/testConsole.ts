@@ -21,14 +21,34 @@ const local = (req: FastifyRequest) => {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
 };
 
-export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
-  if (!ctx.config.TEST_MODE) return;
+/** The one account a test server has: active plan, room for 5 computers. */
+export async function ensureTestAccount(ctx: Ctx): Promise<string> {
+  if (!(await getAccount(ctx.db, TEST_ACCOUNT))) {
+    await upsertAccount(ctx.db, {
+      id: TEST_ACCOUNT, email: "test@person.ai.local", display_name: "Local test", status: "active", stripe_customer_id: null,
+    });
+    const now = new Date();
+    await setEntitlements(ctx.db, TEST_ACCOUNT, {
+      plan: "personai_99_monthly", status: "active",
+      current_period_start: now.toISOString(),
+      current_period_end: new Date(now.getTime() + 365 * 86400_000).toISOString(),
+      grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 5,
+      hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(),
+    });
+  }
+  return TEST_ACCOUNT;
+}
 
-  const pw = ctx.config.TEST_CONSOLE_PASSWORD;
+/**
+ * Who may use the test console (and approve OAuth sign-ins on a test server): this computer when
+ * no password is set; otherwise whoever has the password (cookie after sign-in, or HTTP Basic).
+ */
+export function consoleAuth(config: Ctx["config"]) {
+  const pw = config.TEST_CONSOLE_PASSWORD;
   // Signed-in browsers carry this cookie: a hash of the password, so changing the password signs everyone out.
   const COOKIE = "pai_test_console";
   const cookieValue = pw ? sha256Hex(`test-console|${pw}`) : "";
-
+  const passwordOk = (given: string) => !!pw && safeEqualHex(sha256Hex(given), sha256Hex(pw));
   const cookieOk = (req: FastifyRequest) => {
     if (!pw) return false;
     for (const part of (req.headers.cookie ?? "").split(";")) {
@@ -41,9 +61,17 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
     const h = req.headers.authorization ?? "";
     if (!pw || !h.startsWith("Basic ")) return false;
     const decoded = Buffer.from(h.slice(6), "base64").toString("utf8");
-    return safeEqualHex(sha256Hex(decoded.slice(decoded.indexOf(":") + 1)), sha256Hex(pw));
+    return passwordOk(decoded.slice(decoded.indexOf(":") + 1));
   };
   const allowed = (req: FastifyRequest) => (local(req) && !pw) || cookieOk(req) || basicOk(req);
+  return { allowed, passwordOk, needsPassword: !!pw, COOKIE, cookieValue };
+}
+
+export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
+  if (!ctx.config.TEST_MODE) return;
+
+  const pw = ctx.config.TEST_CONSOLE_PASSWORD;
+  const { allowed, passwordOk, COOKIE, cookieValue } = consoleAuth(ctx.config);
 
   /** Pages: show the sign-in form. */
   const pageGuard = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -63,7 +91,7 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
     const limited = await ctx.limiter.take(`testlogin:${req.ip}`, 10);
     if (limited) return reply.code(429).header("retry-after", limited).send({ error: "rate_limited", message: "Too many tries. Wait a minute." });
     const given = String((req.body as { password?: unknown } | null)?.password ?? "");
-    if (!safeEqualHex(sha256Hex(given), sha256Hex(pw))) return reply.code(401).send({ error: "wrong_password", message: "That isn't the password." });
+    if (!passwordOk(given)) return reply.code(401).send({ error: "wrong_password", message: "That isn't the password." });
     const secure = req.protocol === "https" ? "; Secure" : "";
     return reply
       .header("set-cookie", `${COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${secure}`)
@@ -78,19 +106,7 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx) {
 
   /** Makes sure the test account exists with an active plan, and signs the console in as it. */
   app.post("/test/api/session", { preHandler: apiGuard }, async () => {
-    if (!(await getAccount(ctx.db, TEST_ACCOUNT))) {
-      await upsertAccount(ctx.db, {
-        id: TEST_ACCOUNT, email: "test@person.ai.local", display_name: "Local test", status: "active", stripe_customer_id: null,
-      });
-      const now = new Date();
-      await setEntitlements(ctx.db, TEST_ACCOUNT, {
-        plan: "personai_99_monthly", status: "active",
-        current_period_start: now.toISOString(),
-        current_period_end: new Date(now.getTime() + 365 * 86400_000).toISOString(),
-        grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 5,
-        hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(),
-      });
-    }
+    await ensureTestAccount(ctx);
     const t = await mintUserToken(ctx.db, { account_id: TEST_ACCOUNT, session_id: "test-console", scopes: ["owner", "approve"] });
     return {
       token: t.token,
