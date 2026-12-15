@@ -85,6 +85,25 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
   </section>
 
   <section>
+    <h2>Talk to your PC <small id="talkstate"></small></h2>
+    <p class="hint">Talk mode from this browser: speak, and the AI watches the PC's screen and acts on it live. Sends, posts, payments and deletes are checked first and counted down; press Stop on the countdown to cancel. Audio and screen images are never stored.</p>
+    <div class="row">
+      <select id="talkdev"></select>
+      <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="talkspoken"> Spoken replies</label>
+      <button id="talkstart">Start talking</button>
+      <button class="ghost" id="talkstop" disabled>Stop</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="talktext" placeholder="Or type to it" style="flex:1" disabled>
+      <button class="ghost" id="talksend" disabled>Send</button>
+    </div>
+    <div id="talkmsg" class="msg"></div>
+    <div id="talkcountdown"></div>
+    <div id="talkrules" class="hint"></div>
+    <div id="talklog" style="max-height:320px;overflow:auto;font-size:14px;margin-top:8px"></div>
+  </section>
+
+  <section>
     <h2>3. Connect an AI</h2>
     <p class="hint"><b>Saved connections.</b> Each one is a server address plus a bearer token header for one computer. They stay here, so you can come back and copy them any time. Revoke one to cut it off.</p>
     <div class="row">
@@ -175,6 +194,9 @@ async function loadDevices() {
   const curT = $("taskdev").value;
   $("taskdev").innerHTML = devs.length ? devs.map((x) => "<option value='" + esc(x.id) + "'>" + esc(x.name) + (x.online ? "" : " (offline)") + "</option>").join("") : "<option value=''>No computers yet</option>";
   if (curT && devs.some((x) => x.id === curT)) $("taskdev").value = curT;
+  const curK = $("talkdev").value;
+  $("talkdev").innerHTML = $("taskdev").innerHTML;
+  if (curK && devs.some((x) => x.id === curK)) $("talkdev").value = curK;
   const cur = $("conndev").value;
   $("conndev").innerHTML = devs.length ? devs.map((x) => "<option value='" + esc(x.id) + "'>" + esc(x.name) + "</option>").join("") : "<option value=''>No computers yet</option>";
   if (cur && devs.some((x) => x.id === cur)) $("conndev").value = cur;
@@ -413,6 +435,104 @@ setInterval(loadApprovals, 2000);
 setInterval(loadTasks, 3000);
 setInterval(loadDevices, 5000);
 setInterval(loadCalls, 4000);
+
+// ---- Talk mode from the browser (docs/talk-mode.md): mic up as 16 kHz PCM, replies down as 24 kHz PCM.
+const talk = { ws: null, ctx: null, play: null, playAt: 0, stream: null, node: null, aiLine: null, aiText: "" };
+function talkLog(who, text, color) {
+  const d = document.createElement("div");
+  d.style.margin = "4px 0";
+  d.innerHTML = "<b>" + esc(who) + ":</b> " + esc(text).replace(/\n/g, "<br>");
+  if (color) d.style.color = color;
+  $("talklog").appendChild(d);
+  $("talklog").scrollTop = 1e9;
+  return d;
+}
+function talkUi(on) {
+  $("talkstart").disabled = on; $("talkstop").disabled = !on; $("talktext").disabled = !on; $("talksend").disabled = !on;
+  $("talkstate").textContent = on ? "live" : "";
+}
+function talkEnd() {
+  try { talk.node && talk.node.disconnect(); } catch {}
+  try { talk.stream && talk.stream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { talk.ctx && talk.ctx.close(); } catch {}
+  try { talk.play && talk.play.close(); } catch {}
+  talk.ws = talk.ctx = talk.play = talk.stream = talk.node = null;
+  talkUi(false);
+}
+function playPcm(u) {
+  if (!talk.play) return;
+  const n = Math.floor((u.byteLength - 1) / 2);
+  const dv = new DataView(u.buffer, u.byteOffset + 1, n * 2);
+  const b = talk.play.createBuffer(1, n, 24000);
+  const ch = b.getChannelData(0);
+  for (let i = 0; i < n; i++) ch[i] = dv.getInt16(i * 2, true) / 32768;
+  const src = talk.play.createBufferSource();
+  src.buffer = b; src.connect(talk.play.destination);
+  const at = Math.max(talk.play.currentTime + 0.02, talk.playAt);
+  src.start(at); talk.playAt = at + b.duration;
+}
+$("talkstart").onclick = async () => {
+  const dev = $("talkdev").value;
+  if (!dev) return show($("talkmsg"), "Connect a computer first (step 1).", false);
+  $("talklog").innerHTML = ""; $("talkcountdown").innerHTML = ""; $("talkrules").textContent = "";
+  try {
+    talk.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (e) { return show($("talkmsg"), "The browser didn't allow the microphone.", false); }
+  const r = await api("POST", "/v1/talk/sessions", { device_id: dev });
+  if (r.status !== 201) { talkEnd(); return show($("talkmsg"), (r.data && r.data.message) || ("Couldn't start (" + r.status + ")."), false); }
+  show($("talkmsg"), "Connecting...", true);
+  talk.ctx = new AudioContext({ sampleRate: 16000 });
+  talk.play = new AudioContext({ sampleRate: 24000 });
+  const ws = new WebSocket(r.data.ws_url.replace(/^wss?:\/\/[^/]+/, location.origin.replace(/^http/, "ws")));
+  ws.binaryType = "arraybuffer";
+  talk.ws = ws;
+  ws.onopen = async () => {
+    ws.send(JSON.stringify({ type: "hello", spoken_replies: $("talkspoken").checked, input: "open_mic", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }));
+    const code = "class M extends AudioWorkletProcessor{constructor(){super();this.b=[]}process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++)this.b.push(c[k]);if(this.b.length>=1600){const o=new Int16Array(this.b.length);for(let k=0;k<this.b.length;k++){const v=Math.max(-1,Math.min(1,this.b[k]));o[k]=v<0?v*32768:v*32767}this.port.postMessage(o.buffer,[o.buffer]);this.b=[]}}return true}}registerProcessor('m',M)";
+    await talk.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+    const src = talk.ctx.createMediaStreamSource(talk.stream);
+    talk.node = new AudioWorkletNode(talk.ctx, "m");
+    talk.node.port.onmessage = (e) => {
+      if (!talk.ws || talk.ws.readyState !== 1) return;
+      const pcm = new Uint8Array(e.data);
+      const out = new Uint8Array(pcm.length + 1); out[0] = 1; out.set(pcm, 1);
+      talk.ws.send(out);
+    };
+    src.connect(talk.node);
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") { const u = new Uint8Array(e.data); if (u[0] === 0x11) playPcm(u); return; }
+    const m = JSON.parse(e.data);
+    if (m.type === "ready") { talkUi(true); show($("talkmsg"), "Listening. The PC is driven " + (m.computer === "app" ? "by its app (live)" : "through its remote tools (slower)") + ". Free Talk time left: " + Math.round(m.free_seconds_left / 60) + " min.", true); }
+    else if (m.type === "transcript" && m.who === "you") { if (m.final) { talk.aiLine = null; talkLog("You", m.text); } }
+    else if (m.type === "transcript" && m.who === "ai") {
+      if (!talk.aiLine) { talk.aiText = ""; talk.aiLine = talkLog("AI", ""); }
+      talk.aiText += m.text; talk.aiLine.innerHTML = "<b>AI:</b> " + esc(talk.aiText);
+    }
+    else if (m.type === "interrupted") { talk.playAt = 0; if (talk.play) { talk.play.close(); talk.play = new AudioContext({ sampleRate: 24000 }); } }
+    else if (m.type === "overlay" && m.op === "show_card") talkLog(m.args.title || "Card", m.args.body || "", "#2563eb");
+    else if (m.type === "check") talkLog("Check", m.action + ": " + m.state + (m.reason ? " (" + m.reason + ")" : ""), m.state === "blocked" ? "#b91c1c" : "#6b7280");
+    else if (m.type === "countdown") {
+      $("talkcountdown").innerHTML = "<div class='msg bad'>About to run: " + esc(m.action) + " in " + m.seconds + " s <button id='talkcancel'>Stop</button></div>";
+      $("talkcancel").onclick = () => { talk.ws && talk.ws.send(JSON.stringify({ type: "cancel_action", id: m.id })); $("talkcountdown").innerHTML = ""; };
+      setTimeout(() => { $("talkcountdown").innerHTML = ""; }, m.seconds * 1000 + 300);
+    }
+    else if (m.type === "rules") $("talkrules").textContent = m.rules.length ? "Session rules: " + m.rules.map((x) => "when " + x.when + ", " + x.then).join("; ") : "";
+    else if (m.type === "task") talkLog("Task", m.status + (m.note ? ": " + m.note : ""), "#6b7280");
+    else if (m.type === "usage") $("talkstate").textContent = "live, " + m.speech_seconds + " s of speech";
+    else if (m.type === "error") talkLog("Error", m.message, "#b91c1c");
+    else if (m.type === "ended") show($("talkmsg"), m.message || ("Ended (" + m.reason + ")."), m.reason === "stopped_by_person");
+  };
+  ws.onclose = () => talkEnd();
+};
+$("talkstop").onclick = () => { if (talk.ws && talk.ws.readyState === 1) talk.ws.send(JSON.stringify({ type: "stop" })); };
+$("talksend").onclick = () => {
+  const t = $("talktext").value.trim();
+  if (!t || !talk.ws) return;
+  talk.ws.send(JSON.stringify({ type: "text", text: t }));
+  talkLog("You (typed)", t); $("talktext").value = "";
+};
+$("talktext").onkeydown = (e) => { if (e.key === "Enter") $("talksend").onclick(); };
 </script>
 </body>
 </html>`;

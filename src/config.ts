@@ -70,6 +70,23 @@ const Env = z.object({
   /** CheaperInference refuses requests over 4.5 MB; stay under with room for text. */
   AGENT_MAX_REQUEST_BYTES: z.coerce.number().int().positive().default(3_200_000),
   AGENT_ASK_TIMEOUT_S: z.coerce.number().int().positive().default(900),
+  // ---- Talk mode (live voice + screen). Needs GEMINI_API_KEY; risky steps use the checker models.
+  GEMINI_LIVE_MODEL: z.string().default("gemini-3.8-live"),
+  /** Override only for tests or a proxy. */
+  GEMINI_LIVE_URL: z.string().optional(),
+  /** Spoken-reply voice (a Gemini prebuilt voice name); empty = the model's default. */
+  GEMINI_LIVE_VOICE: z.string().optional(),
+  /** Credits per minute of detected speech, after the free minutes. Proposed; set after measuring. */
+  TALK_CREDITS_PER_MINUTE: z.coerce.number().min(0).default(3),
+  TALK_FREE_MINUTES_PER_MONTH: z.coerce.number().min(0).default(30),
+  /** Longest single session. */
+  TALK_MAX_MINUTES: z.coerce.number().positive().default(120),
+  /** Seconds the overlay counts down before a checked send, post, payment or delete. */
+  TALK_COUNTDOWN_S: z.coerce.number().int().min(0).max(10).default(3),
+  /** How long a remote session waits for the PC's app to join before driving it through MCP. */
+  TALK_JOIN_WAIT_MS: z.coerce.number().int().min(0).default(5000),
+  /** Gemini Live price per million tokens, for measuring cost per minute (not confirmed). */
+  GEMINI_LIVE_PRICES_JSON: z.string().default('{"input":3,"output":12}'),
   /** Credits the test account starts with (test servers only). */
   TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),
 });

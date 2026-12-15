@@ -323,4 +323,37 @@ alter table usage_events add column if not exists reason text;
 alter table usage_events add column if not exists session text;
 `,
   },
+  {
+    id: "008_talk",
+    sql: `
+-- Talk mode sessions (live voice + screen). Audio and frames are never stored: only the text
+-- transcript and the action log, like the activity log on the PC.
+create table talk_sessions (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  device_id text not null references devices(id) on delete cascade,
+  origin text not null,               -- app (on the PC itself) | remote (phone or browser)
+  computer text,                      -- app | mcp
+  model text not null,
+  status text not null default 'live', -- live | ended
+  speech_seconds numeric(12,2) not null default 0,
+  billed_seconds numeric(12,2) not null default 0,
+  credits_used numeric(14,4) not null default 0,
+  tokens jsonb not null default '{}'::jsonb,
+  cost_usd numeric(14,6) not null default 0,
+  end_reason text,
+  started_at timestamptz not null default now(),
+  ended_at timestamptz
+);
+create index talk_sessions_account on talk_sessions(account_id, started_at desc);
+create table talk_events (
+  id bigserial primary key,
+  session_id text not null references talk_sessions(id) on delete cascade,
+  kind text not null,
+  data jsonb not null default '{}'::jsonb,
+  at timestamptz not null default now()
+);
+create index talk_events_session on talk_events(session_id, id);
+`,
+  },
 ];

@@ -9,6 +9,7 @@ import { MemoryRateLimiter, RedisRateLimiter, type RateLimiter } from "./meterin
 import { HttpReplitClient, NoReplitClient, type ReplitClient } from "./replit/client.js";
 import { buildApp } from "./server.js";
 import { failOrphans } from "./agent/store.js";
+import { endOrphanTalks } from "./talk/store.js";
 
 const config = loadConfig();
 const log = pino({
@@ -24,6 +25,8 @@ if (!config.REDIS_URL) {
   const orphans = await failOrphans(db);
   if (orphans) log.warn({ orphans }, "marked tasks from before the restart as failed");
 }
+// Live Talk sessions are held in memory, so none survive a restart.
+await endOrphanTalks(db);
 
 let bus: Bus;
 let limiter: RateLimiter;
@@ -49,7 +52,7 @@ const hub = new RelayHub(db, bus, config.INSTANCE_ID, log, {
       .catch(() => {}),
 });
 
-const { app } = await buildApp({ config, db, hub, meter, limiter, replit }, { logger: log });
+const { app, talk } = await buildApp({ config, db, hub, meter, limiter, replit }, { logger: log });
 await hub.start();
 meter.start();
 await app.listen({ port: config.PORT, host: config.HOST });
@@ -62,6 +65,7 @@ async function shutdown(signal: string) {
   stopping = true;
   log.info({ signal }, "shutting down");
   const force = setTimeout(() => process.exit(1), 25_000).unref();
+  await talk.stopAll("server_restart").catch(() => {});
   await app.close().catch(() => {});
   await hub.stop();
   await meter.stop();

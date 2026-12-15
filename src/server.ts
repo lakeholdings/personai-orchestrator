@@ -1,5 +1,8 @@
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
 import websocket from "@fastify/websocket";
+import { TalkService } from "./talk/service.js";
+import { talkRoutes } from "./routes/talk.js";
+import type { Computer } from "./agent/computer.js";
 import cors from "@fastify/cors";
 import { CONTRACT_VERSION } from "./contracts.js";
 import type { Ctx } from "./context.js";
@@ -20,8 +23,8 @@ import type { AgentService } from "./agent/runner.js";
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
 export async function buildApp(
   ctx: Omit<Ctx, "log">,
-  opts: { logger?: FastifyBaseLogger; agent?: (ctx: Ctx) => AgentService } = {},
-): Promise<{ app: FastifyInstance; ctx: Ctx; agent: AgentService }> {
+  opts: { logger?: FastifyBaseLogger; agent?: (ctx: Ctx) => AgentService; talkComputer?: (accountId: string, deviceId: string) => Computer } = {},
+): Promise<{ app: FastifyInstance; ctx: Ctx; agent: AgentService; talk: TalkService }> {
   // The logger (main.ts) redacts authorization headers and signatures: secrets never reach logs.
   // Test servers also accept the key inside the MCP address (/mcp/k/<key>) for AI apps that
   // can't send a header. The key moves into the Authorization header before anything else runs.
@@ -88,6 +91,8 @@ export async function buildApp(
   await app.register(async (a) => testConsoleRoutes(a, full, agent));
   await app.register(async (a) => adminDiagRoutes(a, full, agent));
   await app.register(async (a) => approvalRoutes(a, full));
+  const talk = new TalkService(full, agent.router, agent, opts.talkComputer);
+  await app.register(async (a) => talkRoutes(a, full, talk));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
@@ -95,5 +100,5 @@ export async function buildApp(
     reply.code(status).send({ error: status >= 500 ? "internal" : "bad_request", message: status >= 500 ? "Something went wrong." : err.message });
   });
 
-  return { app, ctx: full, agent };
+  return { app, ctx: full, agent, talk };
 }

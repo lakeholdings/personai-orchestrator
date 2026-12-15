@@ -1,0 +1,394 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import WebSocket, { WebSocketServer } from "ws";
+import { FakePc, json, linkComputer, seedAccount, startHarness, waitFor, type Harness } from "./helpers.js";
+import { AgentService } from "../src/agent/runner.js";
+import { Router } from "../src/agent/router.js";
+import { creditBalance, grantCredits } from "../src/agent/store.js";
+import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/agent/types.js";
+import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
+import { BIN } from "../src/talk/protocol.js";
+import { liveSchema } from "../src/talk/session.js";
+
+/** Stands in for Gemini Live: records what the server sends and lets a test push messages back. */
+class FakeLive {
+  wss!: WebSocketServer;
+  url = "";
+  setups: any[] = [];
+  received: any[] = [];
+  sockets: WebSocket[] = [];
+  async start() {
+    this.wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise((r) => this.wss.once("listening", r));
+    this.url = `ws://127.0.0.1:${(this.wss.address() as { port: number }).port}/live`;
+    this.wss.on("connection", (ws, req) => {
+      if (!/key=gem-test/.test(req.url ?? "")) return ws.close(1008, "bad key");
+      this.sockets.push(ws);
+      ws.on("message", (d) => {
+        const m = JSON.parse(d.toString());
+        if (m.setup) {
+          this.setups.push(m.setup);
+          ws.send(JSON.stringify({ setupComplete: {} }));
+          ws.send(JSON.stringify({ sessionResumptionUpdate: { newHandle: `h${this.setups.length}`, resumable: true } }));
+        } else this.received.push(m);
+      });
+    });
+  }
+  get ws() {
+    return this.sockets[this.sockets.length - 1]!;
+  }
+  push(m: unknown) {
+    this.ws.send(JSON.stringify(m));
+  }
+  toolCall(id: string, name: string, args: Record<string, unknown>) {
+    this.push({ toolCall: { functionCalls: [{ id, name, args }] } });
+  }
+  async response(id: string): Promise<any> {
+    let r: any;
+    await waitFor(async () => {
+      r = this.received.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((f: any) => f.id === id);
+      return !!r;
+    }, 8000);
+    return r.response;
+  }
+}
+
+/** The careful checker: approves only when the screenshot text and request agree on #design-team. */
+class FakeChecker implements Provider {
+  name = "anthropic" as const;
+  checks: string[] = [];
+  async once(_c: ModelChoice, system: string, user: Part[]) {
+    if (system !== TALK_CHECK_SYSTEM) throw new Error("unexpected prompt");
+    const text = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+    this.checks.push(text);
+    const ok = /#design-team/.test(text) && !/#general/.test(text.split("Action about to run:")[1] ?? "");
+    return { text: JSON.stringify({ approve: ok, reason: ok ? "Right channel." : "That's #general, not the channel you asked for." }), usage: { input: 1000, output: 50, cache_read: 0, cache_write: 0 } };
+  }
+  actor(): ActorSession {
+    throw new Error("no actor in talk tests");
+  }
+}
+
+class TalkClient {
+  ws!: WebSocket;
+  msgs: any[] = [];
+  audio: Buffer[] = [];
+  closed = false;
+  async open(url: string) {
+    this.ws = new WebSocket(url.replace("ws://localhost:8080", h.wsBase));
+    this.ws.on("message", (d, bin) => {
+      if (bin) this.audio.push(d as Buffer);
+      else this.msgs.push(JSON.parse(d.toString()));
+    });
+    this.ws.on("close", () => (this.closed = true));
+    await new Promise<void>((res, rej) => {
+      this.ws.once("open", () => res());
+      this.ws.once("unexpected-response", (_q, r) => rej(new Error(`answered ${r.statusCode}`)));
+      this.ws.once("error", rej);
+    });
+    return this;
+  }
+  send(m: unknown) {
+    this.ws.send(JSON.stringify(m));
+  }
+  bin(tag: number, body: Buffer) {
+    this.ws.send(Buffer.concat([Buffer.from([tag]), body]));
+  }
+  async next(type: string, pred: (m: any) => boolean = () => true): Promise<any> {
+    let found: any;
+    await waitFor(async () => {
+      found = this.msgs.find((m) => m.type === type && !m.__taken && pred(m));
+      return !!found;
+    }, 8000);
+    found.__taken = true;
+    return found;
+  }
+  has(type: string) {
+    return this.msgs.some((m) => m.type === type);
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+/** One second of loud 16 kHz audio. */
+const loud = (seconds = 1) => {
+  const b = Buffer.alloc(32_000 * seconds);
+  for (let i = 0; i < b.length / 2; i++) b.writeInt16LE(i % 2 ? 9000 : -9000, i * 2);
+  return b;
+};
+
+let h: Harness;
+let live: FakeLive;
+let checker: FakeChecker;
+let user: string;
+let deviceId: string;
+let deviceToken: string;
+
+beforeAll(async () => {
+  live = new FakeLive();
+  await live.start();
+  checker = new FakeChecker();
+  h = await startHarness({
+    env: {
+      GEMINI_API_KEY: "gem-test", GEMINI_LIVE_URL: live.url, TALK_JOIN_WAIT_MS: "400", TALK_COUNTDOWN_S: "1",
+      TALK_FREE_MINUTES_PER_MONTH: "0.05", TALK_CREDITS_PER_MINUTE: "6",
+    },
+    agent: (ctx) => new AgentService(ctx, new Router({ anthropic: checker }), { maxSteps: 5, maxCreditsPerTask: 50, markup: 2, askTimeoutS: 5, maxRequestBytes: 3_200_000 }),
+  });
+  user = await seedAccount(h, "acct_talk", 5);
+  await grantCredits(h.db, "acct_talk", 100, "grant", "talk-test");
+  ({ deviceId, deviceToken } = await linkComputer(h, user));
+});
+afterAll(async () => {
+  await h.talk.stopAll("test_end");
+  await h.close();
+  live.wss.close();
+});
+
+async function appSession(hello: Record<string, unknown> = {}) {
+  const r = await json(h, "POST", "/v1/talk/sessions", {}, deviceToken);
+  expect(r.status).toBe(201);
+  expect(r.body.origin).toBe("app");
+  const c = await new TalkClient().open(r.body.ws_url);
+  c.send({ type: "hello", app_version: "0.2.0", screen: { width: 1920, height: 1080 }, timezone: "America/New_York", ...hello });
+  const ready = await c.next("ready");
+  return { c, ready, id: r.body.session_id as string };
+}
+
+describe("Talk mode from the desktop app", () => {
+  it("bridges voice and screen to Gemini Live and runs actions in the app", async () => {
+    const { c, ready } = await appSession();
+    expect(ready).toMatchObject({ role: "both", computer: "app", model: "gemini-3.8-live", spoken_replies: false });
+    const setup = live.setups.at(-1);
+    expect(setup.model).toBe("models/gemini-3.8-live");
+    const names = setup.tools[0].functionDeclarations.map((f: any) => f.name);
+    expect(names).toEqual(expect.arrayContaining(["click", "type_text", "show_card", "get_ui_tree", "hand_off_task", "set_session_rule"]));
+    const click = setup.tools[0].functionDeclarations.find((f: any) => f.name === "click");
+    expect(click.parameters.properties.effect.enum).toContain("send");
+    expect(setup.systemInstruction.parts[0].text).toMatch(/Spoken replies are OFF/);
+
+    c.bin(BIN.MIC, loud(1));
+    c.bin(BIN.SCREEN, Buffer.from("jpegdata"));
+    await waitFor(async () => live.received.some((m) => m.realtimeInput?.audio) && live.received.some((m) => m.realtimeInput?.video), 4000);
+    expect(live.received.find((m) => m.realtimeInput?.audio).realtimeInput.audio.mimeType).toBe("audio/pcm;rate=16000");
+
+    live.push({ serverContent: { inputTranscription: { text: "open mail" } } });
+    expect((await c.next("transcript")).text).toBe("open mail");
+
+    live.toolCall("t1", "open_app", { target: "Mail", caption: "Opening Mail" });
+    const act = await c.next("action");
+    expect(act).toMatchObject({ id: "t1", name: "open_app", caption: "Opening Mail" });
+    expect(act.countdown_s).toBeUndefined();
+    c.send({ type: "action_result", id: "t1", ok: true, text: "Mail is open" });
+    expect(await live.response("t1")).toMatchObject({ ok: true, status: "done", result: "Mail is open" });
+
+    live.toolCall("t2", "show_card", { title: "Priorities", body: "Leah: hike\nKate: visuals" });
+    expect(await c.next("overlay")).toMatchObject({ op: "show_card", args: { title: "Priorities" } });
+    expect(await live.response("t2")).toMatchObject({ ok: true });
+
+    // Spoken replies are off: no audio reaches the app.
+    live.push({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.from("xx").toString("base64") } }] } } });
+    live.push({ serverContent: { turnComplete: true } });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(c.audio.length).toBe(0);
+    c.send({ type: "stop" });
+    expect((await c.next("ended")).reason).toBe("stopped_by_person");
+  });
+
+  it("checks sends with the careful model: blocks the wrong chat, counts down the right one", async () => {
+    const { c } = await appSession({ spoken_replies: true });
+    c.bin(BIN.SCREEN, Buffer.from("frame"));
+    live.push({ serverContent: { inputTranscription: { text: "post that in #design-team" } } });
+    live.push({ serverContent: { turnComplete: true } });
+    await c.next("transcript");
+
+    live.toolCall("s1", "press_keys", { keys: "enter", effect: "send", target: "#general" });
+    expect(await live.response("s1")).toMatchObject({ ok: false, blocked: true });
+    expect((await c.next("check", (m) => m.state === "blocked")).reason).toMatch(/#general/);
+    expect(c.msgs.some((m) => m.type === "action" && m.id === "s1")).toBe(false);
+
+    live.toolCall("s2", "press_keys", { keys: "enter", effect: "send", target: "#design-team" });
+    const act = await c.next("action", (m) => m.id === "s2");
+    expect(act.countdown_s).toBe(1);
+    c.send({ type: "action_result", id: "s2", ok: true });
+    expect(await live.response("s2")).toMatchObject({ ok: true });
+
+    // A click on a "Send" button counts as a send even without effect.
+    live.toolCall("s3", "click", { element: "Send" });
+    await c.next("check", (m) => m.state === "checking" && /Send/.test(m.action));
+    expect((await c.next("action", (m) => m.id === "s3")).countdown_s).toBe(1);
+    c.send({ type: "action_result", id: "s3", ok: false, status: "cancelled" });
+    expect(await live.response("s3")).toMatchObject({ ok: false, status: "cancelled" });
+    expect(checker.checks.length).toBe(3);
+
+    // Spoken replies on: audio goes down tagged.
+    live.push({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.from("pcm").toString("base64") } }] } } });
+    await waitFor(async () => c.audio.length > 0, 3000);
+    expect(c.audio[0]![0]).toBe(BIN.SPEECH);
+    c.close();
+  });
+
+  it("keeps session voice rules, shows them, and stops when the person takes the mouse", async () => {
+    const { c } = await appSession();
+    live.toolCall("r1", "set_session_rule", { when: "I snap my fingers", then: "press send in the open email" });
+    expect((await c.next("rules")).rules[0]).toMatchObject({ when: "I snap my fingers" });
+    expect(await live.response("r1")).toMatchObject({ ok: true });
+    c.send({ type: "paused", paused: true });
+    await waitFor(async () => live.received.some((m) => /took over/.test(JSON.stringify(m.clientContent ?? ""))), 3000);
+    live.toolCall("r2", "click", { x: 1, y: 2 });
+    expect(await live.response("r2")).toMatchObject({ ok: false });
+    c.close();
+  });
+
+  it("uses the app's own action list and the accessibility tree", async () => {
+    const { c } = await appSession({
+      actions: [{ name: "invoke", description: "Invoke a UI element", parameters: { type: "object", properties: { element: { type: "string" } }, required: ["element"], additionalProperties: false } }],
+    });
+    const decl = live.setups.at(-1).tools[0].functionDeclarations.find((f: any) => f.name === "invoke");
+    expect(decl.parameters).toMatchObject({ type: "OBJECT", required: ["element"] });
+    expect(decl.parameters.additionalProperties).toBeUndefined();
+    c.send({ type: "ui_tree", window: "Mail", tree: { name: "Mail", children: [{ role: "button", name: "New message" }] } });
+    await new Promise((r) => setTimeout(r, 100));
+    live.toolCall("u1", "get_ui_tree", {});
+    expect((await live.response("u1")).tree).toMatch(/New message/);
+    c.close();
+  });
+
+  it("keeps a text log only, and reconnects to Gemini after goAway with the resumption handle", async () => {
+    const { c, id } = await appSession();
+    live.push({ serverContent: { inputTranscription: { text: "what's on my calendar" } } });
+    live.push({ serverContent: { outputTranscription: { text: "Two meetings." } } });
+    live.push({ serverContent: { turnComplete: true } });
+    await c.next("transcript", (m) => m.who === "ai");
+    const before = live.setups.length;
+    live.push({ goAway: { timeLeft: "5s" } });
+    await waitFor(async () => live.setups.length > before, 4000);
+    expect(live.setups.at(-1).sessionResumption.handle).toBe(`h${before}`);
+    c.send({ type: "stop" });
+    await c.next("ended");
+    const log = await json(h, "GET", `/v1/talk/sessions/${id}`, undefined, user);
+    expect(log.status).toBe(200);
+    const kinds = log.body.events.map((e: any) => e.kind);
+    expect(kinds).toEqual(expect.arrayContaining(["started", "you", "ai", "ended"]));
+    expect(JSON.stringify(log.body.events)).not.toMatch(/jpeg|inlineData/);
+    expect(log.body.session.status).toBe("ended");
+  });
+});
+
+describe("Talk mode from a phone or browser", () => {
+  it("asks the PC to join, then runs actions on the PC's own socket", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    expect(r.status).toBe(201);
+    expect(r.body.origin).toBe("remote");
+    const join = await pc.next("talk_join");
+    expect(join.session_id).toBe(r.body.session_id);
+    const voice = await new TalkClient().open(r.body.ws_url);
+    const computer = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    computer.send({ type: "hello", app_version: "0.2.0" });
+    voice.send({ type: "hello", spoken_replies: true });
+    expect(await voice.next("ready")).toMatchObject({ role: "voice", computer: "app" });
+    expect(await computer.next("ready")).toMatchObject({ role: "computer" });
+    expect(live.setups.at(-1).systemInstruction.parts[0].text).toMatch(/phone or another browser/);
+
+    live.toolCall("p1", "scroll", { direction: "down" });
+    const act = await computer.next("action");
+    expect(voice.msgs.some((m) => m.type === "action")).toBe(false);
+    computer.send({ type: "action_result", id: act.id, ok: true });
+    expect(await live.response("p1")).toMatchObject({ ok: true });
+    live.toolCall("p2", "show_card", { body: "Done" });
+    await voice.next("overlay");
+    await computer.next("overlay");
+    voice.close();
+    await waitFor(async () => computer.closed, 3000);
+    await pc.close();
+  });
+
+  it("drives the PC through MCP when its app doesn't join", async () => {
+    const calls: string[] = [];
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    pc.answer = (_s, msg) => {
+      if (msg.method === "initialize") return { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "person.ai" } } };
+      if (msg.method === "tools/list") {
+        return { jsonrpc: "2.0", id: msg.id, result: { tools: ["ghost_screenshot", "ghost_click", "pai_email"].map((name) => ({ name, description: name, inputSchema: { type: "object", properties: { x: { type: ["number", "null"] } } } })) } };
+      }
+      if (msg.method === "tools/call") {
+        calls.push(msg.params.name);
+        if (msg.params.name === "ghost_screenshot") return { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] } };
+        return { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `did ${msg.params.name}` }] } };
+      }
+      return null;
+    };
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    const voice = await new TalkClient().open(r.body.ws_url);
+    voice.send({ type: "hello" });
+    expect(await voice.next("ready")).toMatchObject({ computer: "mcp" });
+    const decls = live.setups.at(-1).tools[0].functionDeclarations;
+    expect(decls.find((f: any) => f.name === "ghost_click").parameters.properties.x.type).toBe("NUMBER");
+    expect(decls.some((f: any) => f.name === "get_ui_tree")).toBe(false);
+    await waitFor(async () => live.received.some((m) => m.realtimeInput?.video?.mimeType === "image/png"), 5000);
+
+    live.toolCall("m1", "ghost_click", { x: 5, effect: "none" });
+    expect(await live.response("m1")).toMatchObject({ ok: true, result: "did ghost_click" });
+    // pai_email is a send tool: checked, then counted down on the phone, which can cancel it.
+    live.push({ serverContent: { inputTranscription: { text: "email the #design-team notes" } } });
+    live.push({ serverContent: { turnComplete: true } });
+    live.toolCall("m2", "pai_email", { op: "send" });
+    const cd = await voice.next("countdown");
+    voice.send({ type: "cancel_action", id: cd.id });
+    expect(await live.response("m2")).toMatchObject({ ok: false, status: "cancelled" });
+    expect(calls).not.toContain("pai_email");
+    voice.send({ type: "stop" });
+    await voice.next("ended");
+    await pc.close();
+  });
+
+  it("refuses an offline computer and someone else's", async () => {
+    await waitFor(async () => !(await h.hub.isOnline(deviceId)), 5000);
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    expect(r.status).toBe(409);
+    const other = await seedAccount(h, "acct_talk_other", 1);
+    expect((await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, other)).status).toBe(404);
+    expect((await json(h, "POST", "/v1/talk/sessions", {})).status).toBe(401);
+  });
+});
+
+describe("Talk metering", () => {
+  it("charges speech past the free minutes and stops at zero credits", async () => {
+    const tok = await seedAccount(h, "acct_meter", 1);
+    const { deviceToken: dt } = await linkComputer(h, tok);
+    const r = await json(h, "POST", "/v1/talk/sessions", {}, dt);
+    expect(r.status).toBe(201);
+    expect(r.body.free_seconds_left).toBe(3);
+    const c = await new TalkClient().open(r.body.ws_url);
+    c.send({ type: "hello" });
+    await c.next("ready");
+    for (let i = 0; i < 6; i++) c.bin(BIN.MIC, loud(1));
+    c.bin(BIN.MIC, Buffer.alloc(64_000)); // two seconds of silence: not speech
+    await new Promise((res) => setTimeout(res, 200));
+    c.send({ type: "stop" });
+    await c.next("ended");
+    const s = (await json(h, "GET", "/v1/talk/sessions", undefined, tok)).body.sessions[0];
+    expect(s.speech_seconds).toBeCloseTo(6, 0);
+    // 3 s free, 3 s billed at 6 credits/min = 0.3 credits; the account had none, so it goes negative.
+    expect(s.credits_used).toBeCloseTo(0.3, 2);
+    expect(await creditBalance(h.db, "acct_meter")).toBeCloseTo(-0.3, 2);
+    const again = await json(h, "POST", "/v1/talk/sessions", {}, dt);
+    expect(again.status).toBe(402);
+  });
+
+  it("tickets are single use", async () => {
+    const r = await json(h, "POST", "/v1/talk/sessions", {}, deviceToken);
+    const c = await new TalkClient().open(r.body.ws_url);
+    await expect(new TalkClient().open(r.body.ws_url)).rejects.toThrow(/401/);
+    c.close();
+  });
+});
+
+describe("liveSchema", () => {
+  it("keeps the OpenAPI subset Gemini accepts", () => {
+    expect(liveSchema({ type: "object", properties: { a: { type: ["string", "null"], format: "uri" }, b: { type: "array" } }, required: ["a"], $schema: "x" })).toEqual({
+      type: "OBJECT", properties: { a: { type: "STRING" }, b: { type: "ARRAY", items: { type: "STRING" } } }, required: ["a"],
+    });
+  });
+});

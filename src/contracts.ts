@@ -99,6 +99,8 @@ export type RelayOut =
   | { type: "notify"; notification: ServerNotification }
   | { type: "approval_decided"; request_id: string }
   | { type: "privacy_screen"; on: boolean }
+  /** Talk mode from a phone or browser: open the computer side of this live session (docs/talk-mode.md). */
+  | { type: "talk_join"; session_id: string; ticket: string; ws_url: string; origin: "remote" }
   | { type: "ping" }
   | { type: "pong" };
 

@@ -10,6 +10,7 @@ import { MemoryRateLimiter, type RateLimiter } from "../src/metering/rateLimit.j
 import { NoReplitClient } from "../src/replit/client.js";
 import { buildApp } from "../src/server.js";
 import type { AgentService } from "../src/agent/runner.js";
+import type { TalkService } from "../src/talk/service.js";
 import type { Ctx } from "../src/context.js";
 import { signHeaders } from "../src/util/signing.js";
 import pino from "pino";
@@ -35,6 +36,7 @@ export interface Harness {
   wsBase: string;
   config: Config;
   agent: AgentService;
+  talk: TalkService;
   close(): Promise<void>;
 }
 
@@ -53,14 +55,14 @@ export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLim
   const hub = new RelayHub(db, bus, config.INSTANCE_ID, log);
   const meter = new Meter(db, log, 500, 50);
   const replit = new NoReplitClient();
-  const { app, agent } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit }, { agent: opts.agent });
+  const { app, agent, talk } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit }, { agent: opts.agent });
   await hub.start();
   meter.start();
   await app.listen({ port: 0, host: "127.0.0.1" });
   const addr = app.server.address() as { port: number };
   const base = `http://127.0.0.1:${addr.port}`;
   return {
-    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config, agent,
+    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config, agent, talk,
     async close() {
       await app.close();
       await hub.stop();
