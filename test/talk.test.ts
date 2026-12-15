@@ -7,7 +7,7 @@ import { creditBalance, grantCredits } from "../src/agent/store.js";
 import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/agent/types.js";
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
 import { BIN } from "../src/talk/protocol.js";
-import { liveSchema } from "../src/talk/session.js";
+import { liveSchema, toMono16k } from "../src/talk/session.js";
 
 /** Stands in for Gemini Live: records what the server sends and lets a test push messages back. */
 class FakeLive {
@@ -245,9 +245,13 @@ describe("Talk mode from the desktop app", () => {
     expect((await c.next("rules")).rules[0]).toMatchObject({ when: "I snap my fingers" });
     expect(await live.response("r1")).toMatchObject({ ok: true });
     c.send({ type: "paused", paused: true });
-    await waitFor(async () => live.received.some((m) => /took over/.test(JSON.stringify(m.clientContent ?? ""))), 3000);
+    await new Promise((r) => setTimeout(r, 50));
+    // Still listening while the person moves the mouse; only actions wait.
+    const before = live.received.filter((m) => m.realtimeInput?.audio).length;
+    c.bin(BIN.MIC, loud(1));
+    await waitFor(async () => live.received.filter((m) => m.realtimeInput?.audio).length > before, 3000);
     live.toolCall("r2", "click", { x: 1, y: 2 });
-    expect(await live.response("r2")).toMatchObject({ ok: false });
+    expect(await live.response("r2")).toMatchObject({ ok: false, status: "paused" });
     c.close();
   });
 
@@ -397,6 +401,17 @@ describe("Talk metering", () => {
     const c = await new TalkClient().open(r.body.ws_url);
     await expect(new TalkClient().open(r.body.ws_url)).rejects.toThrow(/401/);
     c.close();
+  });
+});
+
+describe("mic conversion", () => {
+  it("turns 48 kHz stereo into 16 kHz mono", () => {
+    const frames = 4800;
+    const b = Buffer.alloc(frames * 4);
+    for (let i = 0; i < frames; i++) { b.writeInt16LE(1000, i * 4); b.writeInt16LE(3000, i * 4 + 2); }
+    const out = toMono16k(b, 48000, 2);
+    expect(out.length).toBe(1600 * 2);
+    expect(out.readInt16LE(100)).toBe(2000);
   });
 });
 

@@ -42,6 +42,9 @@ export const ClientMsg = z.discriminatedUnion("type", [
     /** Voice side settings. */
     spoken_replies: z.boolean().optional(),
     input: z.string().max(40).optional(),
+    /** Mic format, if not 16 kHz mono: the server converts it. */
+    mic_rate: z.number().int().min(8000).max(192000).optional(),
+    mic_channels: z.number().int().min(1).max(8).optional(),
     timezone: z.string().max(100).optional(),
     locale: z.string().max(40).optional(),
   }).passthrough(),

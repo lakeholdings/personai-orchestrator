@@ -57,7 +57,9 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
 ### Client to server
 
 - **`hello`**: send this first, within 15 s.
-  `{"type":"hello","app_version","actions":[ActionDecl...],"screen":{"width","height","scale"},"spoken_replies":false,"input":"open_mic"|"push_to_talk","timezone","locale"}`.
+  `{"type":"hello","app_version","actions":[ActionDecl...],"screen":{"width","height","scale"},"spoken_replies":false,"input":"open_mic"|"push_to_talk","timezone","locale","mic_rate":48000,"mic_channels":2}`.
+  - 16 kHz mono mic audio is best. If the mic runs at another rate or channel count, say so with
+    `mic_rate` and `mic_channels`, and the server converts it.
   - The computer side lists its local `actions`. If it doesn't, the server uses the default list in
     `src/talk/protocol.ts`: `click`, `type_text`, `press_keys`, `scroll`, `open_app`, `zoom_screen`,
     `screenshot_attach`, `record_clip`, `show_card`, `cursor_caption`, `annotate` and `clear_overlay`.
@@ -71,8 +73,9 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
   about 200 KB.
 - **`action_result`**: `{"type":"action_result","id","ok","status":"done"|"failed"|"cancelled"|"paused","text","image","image_mime"}`.
   `image` is optional base64, for example a close-up crop.
-- **`paused`**: `{"type":"paused","paused":true|false}`. The person took the mouse or keyboard,
-  or handed control back. Actions are refused while paused.
+- **`paused`**: `{"type":"paused","paused":true|false}`. The person is using the mouse or
+  keyboard right now. Listening and video carry on; only actions are held (answered with
+  `status:"paused"`).
 - **`cancel_action`**: `{"type":"cancel_action","id"}`. Phone or browser only, to stop a
   countdown.
 - **`stop`** and **`ping`**.

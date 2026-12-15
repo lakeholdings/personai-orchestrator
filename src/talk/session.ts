@@ -230,6 +230,8 @@ export class TalkSession {
   private startedAt = Date.now();
   private paused = false;
   private model: string;
+  private micRate = 16000;
+  private micChannels = 1;
 
   constructor(private deps: TalkDeps, readonly row: TalkRow) {
     this.id = row.id;
@@ -310,6 +312,8 @@ export class TalkSession {
     if (leg.role !== "computer") {
       this.spoken = h.spoken_replies ?? false;
       this.manualActivity = h.input === "push_to_talk" || h.input === "push-to-talk";
+      this.micRate = h.mic_rate ?? 16000;
+      this.micChannels = h.mic_channels ?? 1;
       this.timezone = h.timezone;
     }
     if (leg.role !== "voice") {
@@ -452,9 +456,11 @@ export class TalkSession {
     const body = buf.subarray(1);
     const now = Date.now();
     if (tag === BIN.MIC && leg.role !== "computer") {
-      if (this.paused) return;
-      this.gemini?.sendAudio(body);
-      if (rms(body) > 0.015) this.speech += body.length / 32_000;
+      // Keep listening while the person uses the mouse or keyboard: only actions wait.
+      const pcm = this.micRate === 16000 && this.micChannels === 1 ? body : toMono16k(body, this.micRate, this.micChannels);
+      if (!pcm.length) return;
+      this.gemini?.sendAudio(pcm);
+      if (rms(pcm) > 0.015) this.speech += pcm.length / 32_000;
     } else if (tag === BIN.SCREEN && leg.role !== "voice") {
       this.latestFrame = { mime: "image/jpeg", data: body };
       if (now - this.lastFrameAt < 700) return;
@@ -488,14 +494,12 @@ export class TalkSession {
       case "cancel_action":
         return this.computer?.cancel(m.id);
       case "paused":
+        // The person is using the mouse or keyboard right now (sent per burst of input, cleared
+        // shortly after). Listening and video carry on; only actions wait.
         if (leg.role === "voice") return;
         this.paused = m.paused;
-        this.log("paused", { paused: m.paused });
-        this.broadcast({ type: "paused", paused: m.paused });
-        return this.gemini?.sendNote(
-          m.paused ? "[The person took over the mouse or keyboard. Stop acting and wait.]" : "[The person handed control back.]",
-          false,
-        );
+        if (this.row.origin === "remote" && this.voice && this.voice !== leg) this.voice.send({ type: "paused", paused: m.paused });
+        return;
       case "hello":
         return;
     }
@@ -573,7 +577,7 @@ export class TalkSession {
       if (c.name === "show_card") this.log("card", { title: c.args.title ?? null, body: String(c.args.body ?? "").slice(0, 2000) });
       return { ok: true };
     }
-    if (this.paused) return { ok: false, error: "The person has taken over the mouse or keyboard. Wait for them." };
+    if (this.paused) return { ok: false, status: "paused", error: "The person is using the mouse or keyboard right now. Wait a moment, then try again if they still want it." };
     if (this.taskId && decl.kind === "act" && !(await this.taskDone())) {
       return { ok: false, error: "A handed-off task is still running on this computer. Ask the person if they want to cancel it first." };
     }
@@ -770,6 +774,29 @@ export class TalkSession {
     }
     this.deps.onEnd(this);
   }
+}
+
+/** 16-bit PCM at any rate and channel count to 16 kHz mono (channel average, linear interpolation). */
+export function toMono16k(buf: Buffer, rate: number, channels: number): Buffer {
+  const frames = Math.floor(buf.length / (2 * channels));
+  if (!frames) return Buffer.alloc(0);
+  const mono = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) sum += buf.readInt16LE((i * channels + c) * 2);
+    mono[i] = sum / channels;
+  }
+  const outLen = Math.floor((frames * 16000) / rate);
+  const out = Buffer.alloc(outLen * 2);
+  const step = rate / 16000;
+  for (let j = 0; j < outLen; j++) {
+    const pos = j * step;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(frames - 1, i0 + 1);
+    const v = mono[i0]! + (mono[i1]! - mono[i0]!) * (pos - i0);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v))), j * 2);
+  }
+  return out;
 }
 
 function riskyTarget(args: Record<string, unknown>): boolean {
