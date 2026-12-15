@@ -196,7 +196,14 @@ describe("Talk mode from the desktop app", () => {
   });
 
   it("checks sends with the careful model: blocks the wrong chat, counts down the right one", async () => {
-    const { c } = await appSession({ spoken_replies: true });
+    const { c } = await appSession({
+      spoken_replies: true,
+      actions: [
+        { name: "press_keys", description: "keys", parameters: { type: "object", properties: { keys: { type: "string" } } } },
+        { name: "click", description: "click", parameters: { type: "object", properties: { element: { type: "string" } } } },
+        { name: "send_chat", description: "send a chat message, keeping the draft", parameters: { type: "object", properties: { window: { type: "string" }, to: { type: "string" }, text: { type: "string" } } } },
+      ],
+    });
     c.bin(BIN.SCREEN, Buffer.from("frame"));
     live.push({ serverContent: { inputTranscription: { text: "post that in #design-team" } } });
     live.push({ serverContent: { turnComplete: true } });
@@ -220,6 +227,10 @@ describe("Talk mode from the desktop app", () => {
     c.send({ type: "action_result", id: "s3", ok: false, status: "cancelled" });
     expect(await live.response("s3")).toMatchObject({ ok: false, status: "cancelled" });
     expect(checker.checks.length).toBe(3);
+
+    // send_chat is a send by name, even without effect.
+    live.toolCall("s4", "send_chat", { window: "Slack", to: "#general", text: "hi" });
+    expect(await live.response("s4")).toMatchObject({ ok: false, blocked: true });
 
     // Spoken replies on: audio goes down tagged.
     live.push({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.from("pcm").toString("base64") } }] } } });

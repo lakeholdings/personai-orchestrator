@@ -61,7 +61,7 @@ class AppComputer implements ComputerSide {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve({ ok: false, status: "failed", text: "The computer did not finish the action in time." });
-      }, 60_000 + (countdownS ?? 0) * 1000);
+      }, countdownS ? 300_000 : 60_000);
       this.pending.set(id, { resolve, timer });
       const caption = typeof args.caption === "string" ? args.caption : undefined;
       this.leg.send({ type: "action", id, name, args, ...(caption ? { caption } : {}), ...(countdownS ? { countdown_s: countdownS } : {}) });
@@ -540,7 +540,8 @@ export class TalkSession {
     if (this.taskId && decl.kind === "act" && !(await this.taskDone())) {
       return { ok: false, error: "A handed-off task is still running on this computer. Ask the person if they want to cancel it first." };
     }
-    const risky = decl.risky || (typeof c.args.effect === "string" && c.args.effect !== "none") || riskyTarget(c.args);
+    // Names like send_chat or pai_email count as sends even when the app didn't mark them.
+    const risky = decl.risky || RISKY_NAME.test(c.name) || (typeof c.args.effect === "string" && c.args.effect !== "none") || riskyTarget(c.args);
     if (risky) {
       this.broadcast({ type: "check", id: c.id, state: "checking", action: describe(c.name, c.args) });
       const v = await this.check(c.name, c.args);

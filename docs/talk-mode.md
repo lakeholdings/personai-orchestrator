@@ -82,6 +82,9 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
 - **`ready`**: `{session_id, role:"both"|"voice"|"computer", model, computer:"app"|"mcp", credits, free_seconds_left, spoken_replies}`
 - **`action`**: `{id, name, args, caption?, countdown_s?}`, sent to the computer side.
   - Run it locally and answer with `action_result` carrying the same `id`.
+  - x/y are pixels of the latest `0x02` frame (primary screen for now).
+  - A checked step may wait up to 5 minutes for its result, so the owner's local "ask me first" rule
+    can hold it after the countdown.
   - With `countdown_s`, show the countdown card ("About to send ... 3, 2, 1") first. Cancel it if
     the person says stop or moves the mouse, and answer `status:"cancelled"`.
   - `args.caption` is the cursor label. `args.effect` says what the step sends; you can show it on
@@ -107,7 +110,7 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
   `set_session_rule`, `clear_session_rules` and `end_session`.
 
 **Risky steps.** A step is checked when any of these is true:
-- the declaration says `risky`;
+- the declaration says `risky`, or the action's name reads like a send (`send_chat`, `pai_email`, ...);
 - `effect` is anything but `none`;
 - a named target (`element`/`target`/`label`) reads like Send, Post, Pay, Buy, Delete, Submit,
   Publish or Transfer.
