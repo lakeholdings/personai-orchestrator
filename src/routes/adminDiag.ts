@@ -4,6 +4,7 @@
  * `GET /admin/diagnostics` with `Authorization: Bearer <ADMIN_DIAG_TOKEN>`. Off unless the
  * token is set. Names, timings, sizes and reasons only: never screenshots, arguments or keys.
  */
+import { talkEvents } from "../talk/store.js";
 import type { FastifyInstance } from "fastify";
 import { bearer, type Ctx } from "../context.js";
 import { diag } from "../diag.js";
@@ -76,6 +77,17 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
           [nUsage, hours],
         ).catch(() => ({ rows: [] }))
       ).rows.map((u) => ({ ...u, at: u.at instanceof Date ? u.at.toISOString() : u.at, key_name: u.key_id ? keyInfo.get(u.key_id)?.name ?? null : null })),
+      talk: {
+        gemini_key_set: Boolean(ctx.config.GEMINI_API_KEY),
+        anthropic_key_set: Boolean(ctx.config.ANTHROPIC_API_KEY),
+        model: ctx.config.GEMINI_LIVE_MODEL,
+        sessions: await Promise.all(
+          (await ctx.db.query<{ id: string }>(`select id from talk_sessions order by started_at desc limit 8`).catch(() => ({ rows: [] as { id: string }[] }))).rows.map(async (r) => ({
+            ...(await ctx.db.query(`select id, device_id, origin, computer, model, status, speech_seconds, credits_used, tokens, end_reason, started_at, ended_at from talk_sessions where id = $1`, [r.id])).rows[0],
+            events: (await talkEvents(ctx.db, r.id)).slice(-80),
+          })),
+        ),
+      },
       approvals: (
         await ctx.db.query<{ id: string; kind: string; category: string | null; state: string; created_at: Date; client: string | null }>(
           `select id, kind, category, state, created_at, client from approvals order by created_at desc limit 20`,

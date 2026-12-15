@@ -253,8 +253,12 @@ describe("Talk mode from the desktop app", () => {
 
   it("uses the app's own action list and the accessibility tree", async () => {
     const { c } = await appSession({
-      actions: [{ name: "invoke", description: "Invoke a UI element", parameters: { type: "object", properties: { element: { type: "string" } }, required: ["element"], additionalProperties: false } }],
+      screen: { width: 1920.5, height: 1080 },
+      input: "open-mic",
+      actions: [
+        { name: "bad name!", description: "x" },{ name: "invoke", description: "Invoke a UI element", parameters: { type: "object", properties: { element: { type: "string" } }, required: ["element"], additionalProperties: false } }],
     });
+    expect((await c.next("error")).code).toBe("bad_action");
     const decl = live.setups.at(-1).tools[0].functionDeclarations.find((f: any) => f.name === "invoke");
     expect(decl.parameters).toMatchObject({ type: "OBJECT", required: ["element"] });
     expect(decl.parameters.additionalProperties).toBeUndefined();

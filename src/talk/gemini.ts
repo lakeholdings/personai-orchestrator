@@ -47,6 +47,41 @@ export interface LiveEvents {
 
 const DEFAULT_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
+let discovered: { model: string; at: number } | null = null;
+
+/**
+ * Asks Google which models this key can use for live sessions (bidiGenerateContent) and picks
+ * one, preferring names with "live". Cached for an hour.
+ */
+export async function findLiveModel(apiKey: string, notThis: string, log: { warn: (o: object, m: string) => void } | null): Promise<string | null> {
+  if (!log) return null; // tests point at a fake server: nothing to discover
+  if (discovered && Date.now() - discovered.at < 3600_000 && discovered.model !== notThis) return discovered.model;
+  const names: string[] = [];
+  let page = "";
+  for (let i = 0; i < 5; i++) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200${page ? `&pageToken=${page}` : ""}`, {
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) {
+      log.warn({ status: r.status }, "talk: couldn't list Gemini models");
+      return null;
+    }
+    const j = (await r.json()) as { models?: { name: string; supportedGenerationMethods?: string[] }[]; nextPageToken?: string };
+    for (const m of j.models ?? []) if (m.supportedGenerationMethods?.includes("bidiGenerateContent")) names.push(m.name.replace(/^models\//, ""));
+    if (!j.nextPageToken) break;
+    page = encodeURIComponent(j.nextPageToken);
+  }
+  const want = notThis.replace(/^models\//, "");
+  const candidates = names.filter((n) => n !== want);
+  const score = (n: string) => (/live/.test(n) ? 4 : 0) + (/native-audio|audio/.test(n) ? 2 : 0) + (/preview|exp/.test(n) ? 0 : 1);
+  candidates.sort((a, b) => score(b) - score(a) || b.localeCompare(a, undefined, { numeric: true }));
+  log.warn({ live_models: names.slice(0, 20) }, "talk: Gemini live models for this key");
+  const pick = candidates[0] ?? null;
+  if (pick) discovered = { model: pick, at: Date.now() };
+  return pick;
+}
+
 export class GeminiLive extends EventEmitter<LiveEvents> {
   private ws: WebSocket | null = null;
   private handle: string | null = null;
@@ -61,6 +96,10 @@ export class GeminiLive extends EventEmitter<LiveEvents> {
     private url = DEFAULT_URL,
   ) {
     super();
+  }
+
+  setModel(model: string) {
+    this.setup = { ...this.setup, model };
   }
 
   /** Opens the connection and waits for setupComplete. */

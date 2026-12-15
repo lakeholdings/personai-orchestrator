@@ -11,7 +11,7 @@ import type { Router } from "../agent/router.js";
 import { createTask, creditBalance, getTask } from "../agent/store.js";
 import type { Part } from "../agent/types.js";
 import { randomString } from "../util/crypto.js";
-import { GeminiLive, type LiveFunction } from "./gemini.js";
+import { findLiveModel, GeminiLive, type LiveFunction } from "./gemini.js";
 import { ActionDecl, BIN, ClientMsg, DEFAULT_ACTIONS, type ServerMsg } from "./protocol.js";
 import { liveSystem, TALK_CHECK_SYSTEM } from "./prompts.js";
 import {
@@ -229,9 +229,11 @@ export class TalkSession {
   private costUsd = 0;
   private startedAt = Date.now();
   private paused = false;
+  private model: string;
 
   constructor(private deps: TalkDeps, readonly row: TalkRow) {
     this.id = row.id;
+    this.model = deps.ctx.config.GEMINI_LIVE_MODEL;
   }
 
   private get cfg() {
@@ -273,7 +275,13 @@ export class TalkSession {
           return leg.send({ type: "error", code: "bad_message", message: "Not JSON." });
         }
         const p = ClientMsg.safeParse(raw);
-        if (!p.success) return leg.send({ type: "error", code: "bad_message", message: p.error.issues[0]?.message ?? "Bad message." });
+        if (!p.success) {
+          const issue = p.error.issues[0];
+          const where = issue ? `${(raw as { type?: unknown })?.type ?? "?"}.${issue.path.join(".")}: ${issue.message}` : "bad message";
+          this.log("bad_message", { detail: where.slice(0, 300) });
+          this.deps.ctx.log.warn({ talk: this.id, detail: where }, "talk: bad client message");
+          return leg.send({ type: "error", code: "bad_message", message: where });
+        }
         if (p.data.type === "hello") {
           if (helloSeen) return;
           helloSeen = true;
@@ -298,13 +306,25 @@ export class TalkSession {
   }
 
   private async onHello(leg: Leg, h: Extract<ClientMsg, { type: "hello" }>) {
+    this.log("hello", { role: leg.role, app_version: h.app_version ?? null, actions: h.actions?.length ?? 0 });
     if (leg.role !== "computer") {
       this.spoken = h.spoken_replies ?? false;
-      this.manualActivity = h.input === "push_to_talk";
+      this.manualActivity = h.input === "push_to_talk" || h.input === "push-to-talk";
       this.timezone = h.timezone;
     }
     if (leg.role !== "voice") {
-      this.computer = new AppComputer(leg, h.actions?.length ? h.actions : DEFAULT_ACTIONS);
+      const actions: ActionDecl[] = [];
+      const dropped: string[] = [];
+      for (const raw of h.actions ?? []) {
+        const a = ActionDecl.safeParse(raw);
+        if (a.success && !actions.some((x) => x.name === a.data.name)) actions.push(a.data);
+        else dropped.push(`${String((raw as { name?: unknown })?.name ?? "?")}: ${a.success ? "duplicate" : a.error.issues[0]?.message}`);
+      }
+      if (dropped.length) {
+        this.log("actions_dropped", { dropped: dropped.slice(0, 20) });
+        leg.send({ type: "error", code: "bad_action", message: `Ignored actions: ${dropped.join("; ").slice(0, 500)}` });
+      }
+      this.computer = new AppComputer(leg, actions.length ? actions : DEFAULT_ACTIONS);
       this.joinWaiter?.();
     }
     if (leg.role === "computer") return; // the voice side starts the session
@@ -353,7 +373,7 @@ export class TalkSession {
     const g = new GeminiLive(
       this.cfg.GEMINI_API_KEY ?? "",
       {
-        model: this.cfg.GEMINI_LIVE_MODEL,
+        model: this.model,
         system: liveSystem({
           spoken: this.spoken, computer: computer.kind, remote: this.row.origin === "remote", timezone: this.timezone,
           now: new Date().toISOString(), countdown: this.cfg.TALK_COUNTDOWN_S,
@@ -387,10 +407,27 @@ export class TalkSession {
       this.costUsd += (u.prompt * price.input + u.response * price.output) / 1_000_000;
     });
     g.on("closed", (why) => void this.end("ai_disconnected", `The live AI connection ended (${why}).`));
+    this.log("ai_connecting", { model: this.model });
     try {
       await g.connect();
     } catch (e) {
-      return this.end("ai_unavailable", (e as Error).message);
+      const first = (e as Error).message;
+      // The configured model may not exist for this key: find one that does live sessions.
+      const alt = await findLiveModel(this.cfg.GEMINI_API_KEY ?? "", this.model, this.cfg.GEMINI_LIVE_URL ? null : this.deps.ctx.log).catch(() => null);
+      if (!alt || (this.state as string) === "ended") {
+        this.deps.ctx.log.warn({ talk: this.id, err: first }, "talk: Gemini Live refused the session");
+        return this.end("ai_unavailable", first);
+      }
+      this.log("ai_model_switched", { from: this.model, to: alt, error: first.slice(0, 300) });
+      this.deps.ctx.log.warn({ talk: this.id, from: this.model, to: alt, err: first }, "talk: switching Gemini Live model");
+      this.model = alt;
+      g.setModel(alt);
+      try {
+        await g.connect();
+      } catch (e2) {
+        this.deps.ctx.log.warn({ talk: this.id, err: (e2 as Error).message }, "talk: Gemini Live refused the session");
+        return this.end("ai_unavailable", `${first} / ${alt}: ${(e2 as Error).message}`);
+      }
     }
     if ((this.state as string) === "ended") return g.close();
     this.state = "live";
@@ -399,11 +436,11 @@ export class TalkSession {
     const credits = await creditBalance(this.deps.ctx.db, this.row.account_id);
     for (const l of this.legs()) {
       l.send({
-        type: "ready", session_id: this.id, role: l.role, model: this.cfg.GEMINI_LIVE_MODEL, computer: computer.kind,
+        type: "ready", session_id: this.id, role: l.role, model: this.model, computer: computer.kind,
         credits: Math.floor(credits * 100) / 100, free_seconds_left: Math.floor(free), spoken_replies: this.spoken,
       });
     }
-    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.cfg.GEMINI_LIVE_MODEL });
+    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model });
     this.meterTimer = setInterval(() => void this.meter(), 10_000);
     if (computer instanceof McpComputer && computer.screenshotTool) this.shotTimer = setInterval(() => void this.mcpScreenshot(), 3000);
     if (computer instanceof McpComputer) void this.mcpScreenshot();
@@ -699,7 +736,7 @@ export class TalkSession {
     this.tick++;
     await recordTalkUsage(this.deps.ctx.db, this.row, {
       speech_seconds: Math.round(this.speech * 100) / 100, billed_seconds: Math.round(this.billed * 100) / 100,
-      tokens: this.tokens, cost_usd: this.costUsd, credits, ref: `talk:${this.id}:m${this.tick}`, model: this.cfg.GEMINI_LIVE_MODEL,
+      tokens: this.tokens, cost_usd: this.costUsd, credits, ref: `talk:${this.id}:m${this.tick}`, model: this.model,
     }).catch((e) => this.deps.ctx.log.error({ talk: this.id, err: (e as Error).message }, "talk metering failed"));
     if (final) return;
     const free = this.freeLeft();
@@ -722,7 +759,10 @@ export class TalkSession {
     this.flushTranscript();
     if (wasLive) await this.meter(true);
     await this.computer?.close().catch(() => {});
-    this.log("ended", { reason });
+    this.log("ended", { reason, ...(message ? { message: message.slice(0, 500) } : {}) });
+    if (!["stopped_by_person", "closed", "ended_by_ai", "replaced"].includes(reason)) {
+      this.deps.ctx.log.warn({ talk: this.id, reason, message }, "talk session ended");
+    }
     await endTalk(this.deps.ctx.db, this.id, reason).catch(() => {});
     for (const l of this.legs()) {
       l.send({ type: "ended", reason, ...(message ? { message } : {}) });

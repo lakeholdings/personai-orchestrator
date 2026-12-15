@@ -36,14 +36,15 @@ export const ClientMsg = z.discriminatedUnion("type", [
     type: z.literal("hello"),
     app_version: z.string().max(40).optional(),
     /** Computer side: the actions it can run. Missing = the default list. */
-    actions: z.array(ActionDecl).max(80).optional(),
-    screen: z.object({ width: z.number().int().positive(), height: z.number().int().positive(), scale: z.number().positive().optional() }).optional(),
+    // Checked one by one in the session: a bad action is dropped and reported, not the whole hello.
+    actions: z.array(z.unknown()).max(120).optional(),
+    screen: z.unknown().optional(),
     /** Voice side settings. */
     spoken_replies: z.boolean().optional(),
-    input: z.enum(["open_mic", "push_to_talk"]).optional(),
-    timezone: z.string().max(60).optional(),
-    locale: z.string().max(20).optional(),
-  }),
+    input: z.string().max(40).optional(),
+    timezone: z.string().max(100).optional(),
+    locale: z.string().max(40).optional(),
+  }).passthrough(),
   z.object({ type: z.literal("text"), text: z.string().trim().min(1).max(4000) }),
   /** Push-to-talk: the key went down / up. */
   z.object({ type: z.literal("activity"), state: z.enum(["start", "end"]) }),
