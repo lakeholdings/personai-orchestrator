@@ -8,6 +8,7 @@ import { bearer, type Ctx } from "../context.js";
 import { deviceById } from "../store/devices.js";
 import { checkUserToken } from "../store/userTokens.js";
 import type { AgentService } from "../agent/runner.js";
+import { taskSlotProblem } from "../billing.js";
 import { addEvent, createTask, creditBalance, eventsFor, getTask, listTasks, toWireTask, updateTask } from "../agent/store.js";
 
 const NewTask = z.object({
@@ -47,10 +48,8 @@ export async function taskRoutes(app: FastifyInstance, ctx: Ctx, agent: AgentSer
       if ((await creditBalance(ctx.db, req.user!.account_id)) <= 0) {
         return reply.code(402).send({ error: "out_of_credits", message: "Add credits to run a task." });
       }
-      const busy = await ctx.db.query(
-        `select 1 from agent_tasks where device_id = $1 and status in ('queued','running','waiting_for_you') limit 1`, [d.id],
-      );
-      if (busy.rows.length) return reply.code(409).send({ error: "busy", message: "That computer is already running a task. Wait for it or cancel it." });
+      const slot = await taskSlotProblem(ctx.db, req.user!.account_id, d.id);
+      if (slot) return reply.code(409).send({ error: "busy", message: slot });
       if (!(await ctx.hub.isOnline(d.id))) return reply.code(409).send({ error: "offline", message: "That computer is offline." });
       const task = await createTask(ctx.db, { account_id: req.user!.account_id, device_id: d.id, prompt: b.data.prompt });
       void agent.start(task);

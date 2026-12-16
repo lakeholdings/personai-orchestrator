@@ -87,6 +87,11 @@ const Env = z.object({
   TALK_JOIN_WAIT_MS: z.coerce.number().int().min(0).default(5000),
   /** Gemini Live price per million tokens, for measuring cost per minute (not confirmed). */
   GEMINI_LIVE_PRICES_JSON: z.string().default('{"input":3,"output":12}'),
+  /** Freemium defaults for an account the website hasn't sent entitlements for yet (the free tier). */
+  FREE_COMPUTERS: z.coerce.number().int().min(0).default(1),
+  FREE_CONCURRENT_TASKS: z.coerce.number().int().min(1).default(1),
+  /** credits_low goes to the website when the balance drops under this many credits (auto-refill default). */
+  CREDITS_LOW_BELOW: z.coerce.number().min(0).default(200),
   /** Credits the test account starts with (test servers only). */
   TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),
 });

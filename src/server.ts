@@ -20,6 +20,7 @@ import { taskRoutes } from "./routes/tasks.js";
 import { adminDiagRoutes } from "./routes/adminDiag.js";
 import { approvalRoutes } from "./routes/approvals.js";
 import { agentFromConfig } from "./agent/index.js";
+import { FREE_TIER } from "./store/accounts.js";
 import type { AgentService } from "./agent/runner.js";
 
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
@@ -88,7 +89,11 @@ export async function buildApp(
   await app.register(async (a) => mcpRoutes(a, full));
   await app.register(async (a) => releaseRoutes(a, full));
   await app.register(async (a) => oauthRoutes(a, full));
+  FREE_TIER.computers = full.config.FREE_COMPUTERS;
+  FREE_TIER.tasks = full.config.FREE_CONCURRENT_TASKS;
   const agent = (opts.agent ?? agentFromConfig)(full);
+  agent.startHousekeeping();
+  app.addHook("onClose", async () => agent.stopHousekeeping());
   await app.register(async (a) => taskRoutes(a, full, agent));
   await app.register(async (a) => testConsoleRoutes(a, full, agent));
   await app.register(async (a) => adminDiagRoutes(a, full, agent));

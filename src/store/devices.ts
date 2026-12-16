@@ -1,5 +1,6 @@
 import type { Db } from "../db/pool.js";
 import { newId, randomString, sha256Hex, userCode } from "../util/crypto.js";
+import { FREE_TIER } from "./accounts.js";
 
 export const LINK_TTL_S = 600;
 export const LINK_POLL_INTERVAL_S = 3;
@@ -148,7 +149,7 @@ export async function decideLink(
                 (select count(*) from devices where account_id = $1 and unlinked_at is null) as linked`,
         [accountId],
       );
-      const allowed = lim.rows[0]?.allowed ?? 0;
+      const allowed = lim.rows[0]?.allowed ?? FREE_TIER.computers;
       if (Number(lim.rows[0]?.linked ?? 0) >= allowed) {
         await client.query("rollback");
         return "computer_limit";

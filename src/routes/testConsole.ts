@@ -36,13 +36,19 @@ export async function ensureTestAccount(ctx: Ctx): Promise<string> {
     });
     const now = new Date();
     await setEntitlements(ctx.db, TEST_ACCOUNT, {
-      plan: "personai_99_monthly", status: "active",
+      plan: "plus", status: "active",
       current_period_start: now.toISOString(),
       current_period_end: new Date(now.getTime() + 365 * 86400_000).toISOString(),
-      grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 5,
-      hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(),
+      grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 10,
+      hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(), concurrent_tasks: 3,
     });
   }
+  // The test account is on Plus (freemium): 10 computers, 3 tasks at once. Older test servers catch up here.
+  await ctx.db.query(
+    `update entitlements set plan = 'plus', computers_allowed = greatest(computers_allowed, 10), concurrent_tasks = greatest(concurrent_tasks, 3)
+      where account_id = $1`,
+    [TEST_ACCOUNT],
+  );
   if (ctx.config.TEST_WELCOME_CREDITS > 0) {
     await grantCredits(ctx.db, TEST_ACCOUNT, ctx.config.TEST_WELCOME_CREDITS, "grant", "test-welcome");
   }

@@ -378,4 +378,20 @@ create table device_memories (
 create index device_memories_device on device_memories(device_id, created_at);
 `,
   },
+  {
+    id: "010_freemium_billing",
+    sql: `
+-- Freemium credits (2026-12-14): how many tasks may run at once across the account, and the
+-- auto-refill settings Replit sends with entitlements.
+alter table entitlements add column concurrent_tasks int not null default 1;
+alter table entitlements add column auto_refill jsonb not null default '{}'::jsonb;
+-- A credit posted by the website (credit_id) counts once, whatever its reason.
+create unique index credit_ledger_credit_once on credit_ledger(account_id, ref) where kind <> 'model_use';
+-- When the last credits_low event went out, so a balance hovering under the line sends one, not hundreds.
+create table credit_alerts (
+  account_id text primary key references accounts(id) on delete cascade,
+  low_sent_at timestamptz
+);
+`,
+  },
 ];

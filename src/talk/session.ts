@@ -8,6 +8,7 @@ import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "../agent/computer.js";
 import { parseJson, type AgentService } from "../agent/runner.js";
 import type { Router } from "../agent/router.js";
+import { checkCreditsLow, taskSlotProblem } from "../billing.js";
 import { createTask, creditBalance, getTask } from "../agent/store.js";
 import type { Part } from "../agent/types.js";
 import { randomString } from "../util/crypto.js";
@@ -767,6 +768,7 @@ export class TalkSession {
         const usd = router.cost(choice, r.usage);
         const credits = Math.round(usd * this.cfg.CREDIT_MARKUP * 100 * 10_000) / 10_000;
         await chargeTalkModel(this.deps.ctx.db, this.row, { credits, cost_usd: usd, model: choice.model });
+        void checkCreditsLow(this.deps.ctx, this.row.account_id).catch(() => {});
         if (r.refused) {
           errors.push(`${choice.model}: declined`);
           continue;
@@ -851,10 +853,8 @@ export class TalkSession {
     await agent.router.prepare();
     if (!agent.router.ready) return { ok: false, error: "The careful assistant has no AI models set up yet." };
     if (!(await this.taskDone())) return { ok: false, error: "A task is already running. Check task_status or cancel it." };
-    const busy = await this.deps.ctx.db.query(
-      `select 1 from agent_tasks where device_id = $1 and status in ('queued','running','waiting_for_you') limit 1`, [this.row.device_id],
-    );
-    if (busy.rows.length) return { ok: false, error: "Another task is already running on this computer." };
+    const slot = await taskSlotProblem(this.deps.ctx.db, this.row.account_id, this.row.device_id);
+    if (slot) return { ok: false, error: slot };
     if (!(await this.deps.ctx.hub.isOnline(this.row.device_id))) return { ok: false, error: "The computer is offline." };
     const task = await createTask(this.deps.ctx.db, { account_id: this.row.account_id, device_id: this.row.device_id, prompt: goal.slice(0, 4000) });
     this.taskId = task.id;
@@ -916,6 +916,7 @@ export class TalkSession {
       speech_seconds: Math.round(this.speech * 100) / 100, billed_seconds: Math.round(this.billed * 100) / 100,
       tokens: this.tokens, cost_usd: this.costUsd, credits, ref: `talk:${this.id}:m${this.tick}`, model: this.model,
     }).catch((e) => this.deps.ctx.log.error({ talk: this.id, err: (e as Error).message }, "talk metering failed"));
+    if (credits > 0) void checkCreditsLow(this.deps.ctx, this.row.account_id).catch(() => {});
     if (final) return;
     const free = this.freeLeft();
     this.broadcast({ type: "usage", speech_seconds: Math.round(this.speech), credits_used: Math.round(this.billed / 60 * this.cfg.TALK_CREDITS_PER_MINUTE * 100) / 100, free_seconds_left: Math.floor(free) });
