@@ -67,7 +67,7 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
     `overlay` actions only draw on screen. `risky: true` means the app knows the action sends,
     posts, pays or deletes.
 - **`text`**: `{"type":"text","text"}`, something the person typed.
-- **`activity`**: `{"type":"activity","state":"start"|"end"}`, push-to-talk key down or up.
+- **`activity`**: `{"type":"activity","state":"start"|"end"}`, push-to-talk key down or up. Only from the side that is heard, and only when its `hello` said `"input":"push_to_talk"`; others are ignored (Gemini refuses the marks while it detects speech by itself).
 - **`ui_tree`**: `{"type":"ui_tree","window","tree"}`, a UI Automation snapshot of the focused
   window. The model reads it with `get_ui_tree`. Send it when focus changes, and keep it under
   about 200 KB.

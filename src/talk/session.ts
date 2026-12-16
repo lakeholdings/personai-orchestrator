@@ -634,6 +634,10 @@ export class TalkSession {
         this.screen(m.text);
         return this.gemini?.sendText(m.text);
       case "activity":
+        // Push-to-talk marks belong to the side that is heard, and only when it asked for them:
+        // Gemini refuses activityStart while it detects speech by itself, which would break the
+        // phone's session if someone pressed the hotkey at a joined PC.
+        if (leg.role === "computer" || !this.manualActivity) return;
         return this.gemini?.activity(m.state);
       case "ui_tree":
         if (leg.role !== "voice") {

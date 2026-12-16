@@ -326,7 +326,7 @@ describe("Talk mode from a phone or browser", () => {
     await pc.close();
   });
 
-  it("hears and sees only the phone's side, never the joined PC's own mic or camera", async () => {
+  it("hears and sees only the phone's side, never the joined PC's own mic, camera or hotkey", async () => {
     const pc = await new FakePc(h.wsBase, deviceToken).connect();
     const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
     expect(r.status).toBe(201);
@@ -337,8 +337,12 @@ describe("Talk mode from a phone or browser", () => {
     voice.send({ type: "hello" });
     await voice.next("ready");
     await computer.next("ready");
+    const mark = live.received.length;
     const reached = (kind: "audio" | "video", body: Buffer) =>
       live.received.some((m) => m.realtimeInput?.[kind]?.data === body.toString("base64"));
+    // The PC's push-to-talk hotkey: the phone listens with an open mic, so no marks at all.
+    computer.send({ type: "activity", state: "start" });
+    voice.send({ type: "activity", state: "start" });
     const pcMic = Buffer.alloc(3200, 7);
     const phoneMic = Buffer.alloc(3200, 9);
     const pcCamera = Buffer.from("pc-camera-frame");
@@ -351,6 +355,7 @@ describe("Talk mode from a phone or browser", () => {
     await waitFor(async () => reached("audio", phoneMic) && reached("video", phoneCamera), 3000);
     expect(reached("audio", pcMic)).toBe(false);
     expect(reached("video", pcCamera)).toBe(false);
+    expect(live.received.slice(mark).some((m) => m.realtimeInput?.activityStart)).toBe(false);
     voice.send({ type: "stop" });
     await waitFor(async () => computer.closed, 3000);
     await pc.close();
