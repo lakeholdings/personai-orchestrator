@@ -379,8 +379,15 @@ describe("Talk mode from a phone or browser", () => {
     expect(decls.some((f: any) => f.name === "get_ui_tree")).toBe(false);
     await waitFor(async () => live.received.some((m) => m.realtimeInput?.video?.mimeType === "image/png"), 5000);
 
+    // The app joins too late: it's turned away, so a step can't run on both paths.
+    const join = await pc.next("talk_join");
+    const late = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    late.send({ type: "hello", app_version: "0.2.0" });
+    await waitFor(async () => late.closed, 3000);
     live.toolCall("m1", "ghost_click", { x: 5, effect: "none" });
     expect(await live.response("m1")).toMatchObject({ ok: true, result: "did ghost_click" });
+    expect(calls.filter((c) => c === "ghost_click")).toHaveLength(1);
+    expect(late.msgs.some((m) => m.type === "action")).toBe(false);
     // pai_email is a send tool: checked, then it waits for a tap on the phone, which can say no.
     live.push({ serverContent: { inputTranscription: { text: "email the #design-team notes" } } });
     live.push({ serverContent: { turnComplete: true } });
