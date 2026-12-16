@@ -90,6 +90,17 @@ describe("test console (local test server only)", () => {
     }
   });
 
+  it("lets an automated test run in with the admin diagnostics token", async () => {
+    const admin = "a".repeat(40);
+    const cloud = await startHarness({ env: { TEST_MODE: "1", TEST_CONSOLE_PASSWORD: "correct-horse-battery-staple-42", ADMIN_DIAG_TOKEN: admin } });
+    try {
+      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: { authorization: `Bearer ${admin}` } })).status).toBe(200);
+      expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: { authorization: `Bearer ${"b".repeat(40)}` } })).status).toBe(401);
+    } finally {
+      await cloud.close();
+    }
+  });
+
   it("derives every public address from one base URL (Render)", () => {
     const c = loadConfig({
       DATABASE_URL: "x", INTERNAL_SECRET_REPLIT_TO_ORCH: "x".repeat(32), TEST_MODE: "1",

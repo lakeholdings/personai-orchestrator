@@ -51,7 +51,8 @@ export async function ensureTestAccount(ctx: Ctx): Promise<string> {
 
 /**
  * Who may use the test console (and approve OAuth sign-ins on a test server): this computer when
- * no password is set; otherwise whoever has the password (cookie after sign-in, or HTTP Basic).
+ * no password is set; otherwise whoever has the password (cookie after sign-in, or HTTP Basic), or
+ * an automated test run holding ADMIN_DIAG_TOKEN.
  */
 export function consoleAuth(config: Ctx["config"]) {
   const pw = config.TEST_CONSOLE_PASSWORD;
@@ -73,7 +74,13 @@ export function consoleAuth(config: Ctx["config"]) {
     const decoded = Buffer.from(h.slice(6), "base64").toString("utf8");
     return passwordOk(decoded.slice(decoded.indexOf(":") + 1));
   };
-  const allowed = (req: FastifyRequest) => (local(req) && !pw) || cookieOk(req) || basicOk(req);
+  // Automated test runs (test servers only): the operator's ADMIN_DIAG_TOKEN as a Bearer token.
+  const adminWant = config.ADMIN_DIAG_TOKEN ? sha256Hex(config.ADMIN_DIAG_TOKEN) : "";
+  const adminOk = (req: FastifyRequest) => {
+    const h = req.headers.authorization ?? "";
+    return !!adminWant && h.startsWith("Bearer ") && safeEqualHex(sha256Hex(h.slice(7).trim()), adminWant);
+  };
+  const allowed = (req: FastifyRequest) => (local(req) && !pw) || cookieOk(req) || basicOk(req) || adminOk(req);
   return { allowed, passwordOk, needsPassword: !!pw, COOKIE, cookieValue };
 }
 
