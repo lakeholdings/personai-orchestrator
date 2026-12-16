@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import WebSocket, { WebSocketServer } from "ws";
-import { FakePc, json, linkComputer, seedAccount, startHarness, waitFor, type Harness } from "./helpers.js";
+import WebSocket from "ws";
+import { FakeLive, FakePc, json, linkComputer, seedAccount, startHarness, waitFor, type Harness } from "./helpers.js";
 import { AgentService } from "../src/agent/runner.js";
 import { Router } from "../src/agent/router.js";
 import { creditBalance, grantCredits } from "../src/agent/store.js";
@@ -8,50 +8,7 @@ import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
 import { MODERATION_SYSTEM } from "../src/moderation/policy.js";
 import { BIN } from "../src/talk/protocol.js";
-import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
-
-/** Stands in for Gemini Live: records what the server sends and lets a test push messages back. */
-class FakeLive {
-  wss!: WebSocketServer;
-  url = "";
-  setups: any[] = [];
-  received: any[] = [];
-  sockets: WebSocket[] = [];
-  async start() {
-    this.wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    await new Promise((r) => this.wss.once("listening", r));
-    this.url = `ws://127.0.0.1:${(this.wss.address() as { port: number }).port}/live`;
-    this.wss.on("connection", (ws, req) => {
-      if (!/key=gem-test/.test(req.url ?? "")) return ws.close(1008, "bad key");
-      this.sockets.push(ws);
-      ws.on("message", (d) => {
-        const m = JSON.parse(d.toString());
-        if (m.setup) {
-          this.setups.push(m.setup);
-          ws.send(JSON.stringify({ setupComplete: {} }));
-          ws.send(JSON.stringify({ sessionResumptionUpdate: { newHandle: `h${this.setups.length}`, resumable: true } }));
-        } else this.received.push(m);
-      });
-    });
-  }
-  get ws() {
-    return this.sockets[this.sockets.length - 1]!;
-  }
-  push(m: unknown) {
-    this.ws.send(JSON.stringify(m));
-  }
-  toolCall(id: string, name: string, args: Record<string, unknown>) {
-    this.push({ toolCall: { functionCalls: [{ id, name, args }] } });
-  }
-  async response(id: string): Promise<any> {
-    let r: any;
-    await waitFor(async () => {
-      r = this.received.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((f: any) => f.id === id);
-      return !!r;
-    }, 8000);
-    return r.response;
-  }
-}
+import { liveSchema, sendsOnEnter, speedSummary, stepArgs, toMono16k } from "../src/talk/session.js";
 
 /** The careful checker: approves only when the screenshot text and request agree on #design-team. */
 class FakeChecker implements Provider {
@@ -287,6 +244,20 @@ describe("Talk mode from the desktop app", () => {
     c.close();
   });
 
+  it("hands a long job to the hosted agent, holds its own actions meanwhile, and reports the end", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const { c } = await appSession();
+    live.toolCall("h1", "hand_off_task", { goal: "Do my expense report from the receipts folder" });
+    const r = await live.response("h1");
+    expect(r).toMatchObject({ ok: true });
+    expect(await c.next("task")).toMatchObject({ task_id: r.task_id, status: "running" });
+    // The fake models can't plan, so the task stops; Talk hears about it either way.
+    await c.next("task", (m) => ["failed", "done", "cancelled"].includes(m.status));
+    await waitFor(async () => live.received.some((m) => JSON.stringify(m.clientContent ?? "").includes("handed-off task")), 6000);
+    c.close();
+    await pc.close();
+  });
+
   it("uses the app's own action list and the accessibility tree", async () => {
     const { c } = await appSession({
       screen: { width: 1920.5, height: 1080 },
@@ -497,6 +468,15 @@ describe("Talk: speed, accuracy and memory", () => {
     voice.send({ type: "view", on: false });
     voice.close();
     await pc.close();
+  });
+});
+
+describe("Talk speed numbers", () => {
+  it("sums up plain steps and careful checks apart", () => {
+    expect(speedSummary({ run: [], check: [] }, "app", "normal")).toBeNull();
+    expect(speedSummary({ run: [400, 100, 300, 200, 900], check: [2500] }, "mcp", "fast")).toEqual({
+      computer: "mcp", speed: "fast", steps: 5, step_median_ms: 300, step_p90_ms: 900, checks: 1, check_median_ms: 2500,
+    });
   });
 });
 

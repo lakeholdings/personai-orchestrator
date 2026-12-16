@@ -122,6 +122,10 @@ class McpComputer implements ComputerSide {
       kind: /screenshot|zoom|see\b/i.test(t.name) ? ("capture" as const) : ("act" as const),
       risky: RISKY_NAME.test(t.name),
     }));
+    // Cards show on the person's phone (this path has no overlay on the PC).
+    for (const d of DEFAULT_ACTIONS.filter((x) => x.name === "show_card")) {
+      if (!this.actions.some((x) => x.name === d.name)) this.actions.push(d);
+    }
   }
 
   get screenshotTool(): string | undefined {
@@ -266,6 +270,7 @@ export class TalkSession {
   /** The wait for the PC's app is over (it's driven through MCP); a late join is refused. */
   private joinClosed = false;
   private moderator?: Moderator;
+  private timings = { run: [] as number[], check: [] as number[] };
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
   private taskId?: string;
@@ -746,25 +751,33 @@ export class TalkSession {
     if (risky) {
       const args = enterSends && (!c.args.effect || c.args.effect === "none") ? { ...c.args, effect: "send", window: this.lastWindow } : c.args;
       this.broadcast({ type: "check", id: c.id, state: "checking", action: describe(c.name, args) });
+      const c0 = Date.now();
       const v = await this.check(c.name, args);
+      const checkMs = Date.now() - c0;
+      this.timings.check.push(checkMs);
       this.broadcast({ type: "check", id: c.id, state: v.approve ? "approved" : "blocked", action: describe(c.name, args), reason: v.reason });
-      this.log("check", { action: describe(c.name, args), approve: v.approve, reason: v.reason });
+      this.log("check", { action: describe(c.name, args), approve: v.approve, reason: v.reason, ms: checkMs });
       if (!v.approve) return { ok: false, blocked: true, reason: v.reason };
       if (this.tapApprove && this.voice && this.voice !== this.compLeg) {
+        const w0 = Date.now();
         const ok = await this.askTap(c.id, c.name, args, v.reason);
-        this.log("tap", { action: describe(c.name, args), approved: ok });
+        this.log("tap", { action: describe(c.name, args), approved: ok, ms: Date.now() - w0 });
         if (!ok) return { ok: false, status: "cancelled", error: "The person didn't approve it on their phone." };
         tapped = true;
       }
     }
     this.acting++;
     let out: Outcome;
+    const r0 = Date.now();
     try {
       out = await this.withCountdown(c.id, c.name, c.args, risky, tapped);
     } finally {
       this.acting--;
     }
-    this.log("action", { name: c.name, summary: describe(c.name, c.args), ok: out.ok, status: out.status });
+    // How long the step itself took on the PC (countdowns included), for the replay and speed numbers.
+    const runMs = Date.now() - r0;
+    if (out.ok && !risky) this.timings.run.push(runMs);
+    this.log("action", { name: c.name, summary: describe(c.name, c.args), ok: out.ok, status: out.status, ms: runMs });
     if (out.image) {
       this.gemini?.sendFrame(out.image.data, out.image.mime);
       if (decl.kind !== "capture") {
@@ -1002,6 +1015,8 @@ export class TalkSession {
     this.flushTranscript();
     if (wasLive) await this.meter(true);
     await this.computer?.close().catch(() => {});
+    const speed = speedSummary(this.timings, this.computer?.kind ?? null, this.speed);
+    if (speed) this.log("speed", speed);
     this.log("ended", { reason, ...(message ? { message: message.slice(0, 500) } : {}) });
     if (!["stopped_by_person", "closed", "ended_by_ai", "replaced"].includes(reason)) {
       this.deps.ctx.log.warn({ talk: this.id, reason, message }, "talk session ended");
@@ -1013,6 +1028,25 @@ export class TalkSession {
     }
     this.deps.onEnd(this);
   }
+}
+
+/**
+ * Speed of a session, for the replay and diagnostics: how long plain steps took on the PC
+ * (risky steps wait for checks, taps and countdowns, so they are counted apart) and how long
+ * the careful checks took.
+ */
+export function speedSummary(t: { run: number[]; check: number[] }, computer: string | null, speed: string): Record<string, unknown> | null {
+  if (!t.run.length && !t.check.length) return null;
+  const pct = (xs: number[], p: number) => {
+    if (!xs.length) return null;
+    const a = [...xs].sort((x, y) => x - y);
+    return a[Math.min(a.length - 1, Math.floor((p / 100) * a.length))]!;
+  };
+  return {
+    computer, speed,
+    steps: t.run.length, step_median_ms: pct(t.run, 50), step_p90_ms: pct(t.run, 90),
+    checks: t.check.length, check_median_ms: pct(t.check, 50),
+  };
 }
 
 /** 16-bit PCM at any rate and channel count to 16 kHz mono (channel average, linear interpolation). */
