@@ -279,6 +279,7 @@ export class TalkSession {
   private lastViewAt = 0;
   private lastWindow = "";
   private standing = "";
+  private pcNotes = "";
   private memories = 0;
   private hasInstructions = false;
   private approvals = new Map<string, (ok: boolean) => void>();
@@ -371,6 +372,8 @@ export class TalkSession {
       this.tapApprove = remoteVoice && (h.tap_approve ?? true);
     }
     if (leg.role !== "voice") {
+      const notes = (h as { notes?: unknown }).notes;
+      if (typeof notes === "string") this.pcNotes = notes.trim().slice(0, 2000);
       const actions: ActionDecl[] = [];
       const dropped: string[] = [];
       for (const raw of h.actions ?? []) {
@@ -418,7 +421,10 @@ export class TalkSession {
     await setTalkComputer(this.deps.ctx.db, this.id, computer.kind);
     this.usedBefore = await speechSecondsThisMonth(this.deps.ctx.db, this.row.account_id);
     const profile = await getProfile(this.deps.ctx.db, this.row.device_id).catch(() => null);
-    this.standing = profile ? profileText(profile) : "";
+    this.standing = [
+      this.pcNotes ? `The owner's notes about this computer:\n${this.pcNotes}` : "",
+      profile ? profileText(profile) : "",
+    ].filter(Boolean).join("\n\n");
     this.memories = profile?.memories.length ?? 0;
     this.hasInstructions = Boolean(profile?.instructions.trim());
 

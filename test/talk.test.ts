@@ -424,11 +424,12 @@ describe("Talk: speed, accuracy and memory", () => {
 
   it("remembers facts for every AI on the computer and puts standing instructions in the prompt", async () => {
     await json(h, "PUT", "/v1/devices/me/instructions", { instructions: "Use Outlook for email." }, deviceToken);
-    const { c, ready } = await appSession({ speed: "careful" });
+    const { c, ready } = await appSession({ speed: "careful", notes: "Client files are in D:\\Clients" });
     expect(ready.profile).toMatchObject({ instructions: true });
     const sys = live.setups.at(-1).systemInstruction.parts[0].text;
     expect(sys).toMatch(/Use Outlook for email\./);
     expect(sys).toMatch(/CAREFUL/);
+    expect(sys).toMatch(/Client files are in D:/);
     live.toolCall("k1", "remember", { fact: "Kate is my sister" });
     expect(await live.response("k1")).toMatchObject({ ok: true, saved: "Kate is my sister" });
     expect(await c.next("memory")).toMatchObject({ op: "saved", count: 1 });
