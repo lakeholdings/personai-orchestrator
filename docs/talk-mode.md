@@ -51,7 +51,7 @@ Text frames are JSON. Binary frames are media, and their first byte is a tag:
 |---|---|---|
 | `0x01` | up (voice side) | mic: 16-bit LE mono PCM, 16 kHz. About 100 ms per frame is a good size. |
 | `0x02` | up (computer side) | screen frame, JPEG, about 1 per second. Faster frames are dropped. |
-| `0x03` | up | webcam frame, JPEG |
+| `0x03` | up (voice side) | webcam frame, JPEG. Dropped from a computer-only side: a PC that joined a session started from a phone keeps its mic and camera off, and the server ignores both from it. |
 | `0x11` | down (voice side) | spoken reply, 16-bit LE mono PCM, 24 kHz. Only sent when spoken replies are on. |
 
 ### Client to server

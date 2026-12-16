@@ -326,6 +326,36 @@ describe("Talk mode from a phone or browser", () => {
     await pc.close();
   });
 
+  it("hears and sees only the phone's side, never the joined PC's own mic or camera", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    expect(r.status).toBe(201);
+    const join = await pc.next("talk_join");
+    const voice = await new TalkClient().open(r.body.ws_url);
+    const computer = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    computer.send({ type: "hello", app_version: "0.2.0" });
+    voice.send({ type: "hello" });
+    await voice.next("ready");
+    await computer.next("ready");
+    const reached = (kind: "audio" | "video", body: Buffer) =>
+      live.received.some((m) => m.realtimeInput?.[kind]?.data === body.toString("base64"));
+    const pcMic = Buffer.alloc(3200, 7);
+    const phoneMic = Buffer.alloc(3200, 9);
+    const pcCamera = Buffer.from("pc-camera-frame");
+    const phoneCamera = Buffer.from("phone-camera-frame");
+    computer.bin(BIN.MIC, pcMic);
+    computer.bin(BIN.CAMERA, pcCamera);
+    await new Promise((res) => setTimeout(res, 100));
+    voice.bin(BIN.MIC, phoneMic);
+    voice.bin(BIN.CAMERA, phoneCamera);
+    await waitFor(async () => reached("audio", phoneMic) && reached("video", phoneCamera), 3000);
+    expect(reached("audio", pcMic)).toBe(false);
+    expect(reached("video", pcCamera)).toBe(false);
+    voice.send({ type: "stop" });
+    await waitFor(async () => computer.closed, 3000);
+    await pc.close();
+  });
+
   it("drives the PC through MCP when its app doesn't join", async () => {
     const calls: string[] = [];
     const pc = await new FakePc(h.wsBase, deviceToken).connect();

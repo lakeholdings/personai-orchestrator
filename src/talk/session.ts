@@ -613,7 +613,9 @@ export class TalkSession {
       if (now - this.lastFrameAt < speedProfile(this.speed, 0).frameMs) return;
       this.lastFrameAt = now;
       this.gemini?.sendFrame(body);
-    } else if (tag === BIN.CAMERA) {
+    } else if (tag === BIN.CAMERA && leg.role !== "computer") {
+      // Only the person's own side sends a camera. A PC that joined a session started from a
+      // phone has nobody in front of its camera who chose to be seen, so its frames are dropped.
       if (now - this.lastCameraAt < 900) return;
       this.lastCameraAt = now;
       this.gemini?.sendFrame(body);
