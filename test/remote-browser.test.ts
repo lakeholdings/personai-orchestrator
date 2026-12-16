@@ -47,6 +47,7 @@ let h: Harness;
 let live: FakeLive;
 let pc: FakePc;
 let deviceId: string;
+let deviceToken: string;
 const calls: { name: string; args: any }[] = [];
 
 describe.skipIf(!browser)("Phone remote in a browser", () => {
@@ -66,6 +67,7 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
     const session = await (await fetch(`${h.base}/test/api/session`, { method: "POST", headers: { cookie } })).json();
     const linked = await linkComputer(h, session.token, "Travel PC");
     deviceId = linked.deviceId;
+    deviceToken = linked.deviceToken;
     pc = await new FakePc(h.wsBase, linked.deviceToken).connect();
     // The PC answers through MCP (its app doesn't join Talk sessions in this test).
     pc.answer = (_s, msg) => {
@@ -203,6 +205,50 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
 
     await page.click("#stop");
     await expect.poll(() => page.textContent("#st")).toBe("Not connected");
+    expect(errors).toEqual([]);
+    await ctx.close();
+  });
+
+  it("shows any AI's waiting approvals and sends the decision from the phone", async () => {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const page = await ctx.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    await page.goto(`${h.base}/remote#approvals`);
+    await page.fill("#spw", PASSWORD);
+    await page.click("#sf button");
+    await page.waitForSelector("#dev option", { state: "attached" });
+    expect(await page.isHidden("#aprs")).toBe(true);
+
+    // An outside AI on the PC wants to send something: the desktop app asks the owner.
+    const ask = (id: string) => json(h, "POST", "/v1/device/approvals", {
+      id, nonce: "n0nce-123456", kind: "action", action_sha256: "ef".repeat(32), title: "Send the reply to Leah in Outlook",
+      category: "send", window: "Outlook - Inbox", image_base64: SCREEN_PNG, image_mime: "image/png",
+      key_id: "key_x", client: "Claude", expires_at: Math.floor(Date.now() / 1000) + 600,
+    }, deviceToken);
+    expect((await ask("apr_phone0001")).status).toBe(200);
+    await page.waitForSelector("#aprs .apr", { timeout: 8000 });
+    const card = await page.textContent("#aprs");
+    expect(card).toContain("Waiting for your OK");
+    expect(card).toContain("Send the reply to Leah in Outlook");
+    expect(card).toContain("Claude on Travel PC · Outlook - Inbox");
+    await expect.poll(() => page.evaluate(() => (document.querySelector("#aprs img") as HTMLImageElement | null)?.naturalWidth ?? 0)).toBe(8);
+    await page.click('#aprs button[data-d="approve"]');
+    await expect.poll(async () => (await json(h, "GET", "/v1/device/approvals/apr_phone0001", undefined, deviceToken)).body.state).toBe("approved");
+    await expect.poll(() => page.isHidden("#aprs")).toBe(true);
+    expect(await page.textContent("#log")).toContain("Approved. The computer goes ahead.");
+
+    // Deny works the same way.
+    expect((await ask("apr_phone0002")).status).toBe(200);
+    await page.waitForSelector('#aprs button[data-d="deny"]', { timeout: 8000 });
+    await page.click('#aprs button[data-d="deny"]');
+    await expect.poll(async () => (await json(h, "GET", "/v1/device/approvals/apr_phone0002", undefined, deviceToken)).body.state).toBe("denied");
+
+    // Notifications: the service worker runs and Settings offers to turn them on.
+    await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration("/remote")))).toBe(true);
+    await page.click("#more");
+    await page.waitForSelector("#non", { timeout: 5000 });
+    expect(await page.textContent("#notif")).toContain("Turn on notifications");
     expect(errors).toEqual([]);
     await ctx.close();
   });

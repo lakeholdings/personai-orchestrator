@@ -570,4 +570,25 @@ create table sso_states (
 );
 `,
   },
+  {
+    id: "016_push_subscriptions",
+    sql: `
+-- Phone notifications (Web Push): one row per browser that turned them on. The endpoint and keys
+-- come from the browser; payloads are encrypted to the browser's key (RFC 8291).
+create table push_subscriptions (
+  id text primary key,
+  account_id text not null references accounts(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  label text,
+  -- Approvals go only to browsers signed in by someone who may decide them.
+  can_approve boolean not null default false,
+  created_at timestamptz not null default now(),
+  last_ok_at timestamptz,
+  failures int not null default 0
+);
+create index push_subscriptions_account on push_subscriptions(account_id);
+`,
+  },
 ];

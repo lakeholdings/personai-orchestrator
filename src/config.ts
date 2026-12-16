@@ -50,6 +50,13 @@ const Env = z.object({
   ADMIN_DIAG_TOKEN: z.string().min(32).optional(),
   /** Ed25519 private key (base64, 32-byte seed or PKCS8 DER) that signs owners' approval decisions. */
   APPROVALS_PRIVATE_KEY: z.string().optional(),
+  // ---- Phone notifications (Web Push, docs/push.md). On test servers a key is derived when unset.
+  /** VAPID private key: 32 bytes, base64url (P-256). Unset in production = no phone notifications. */
+  VAPID_PRIVATE_KEY: z.string().optional(),
+  /** Who push services contact about our pushes (RFC 8292): a mailto: or https: address. */
+  VAPID_SUBJECT: z.string().default("https://person.ai"),
+  /** Extra push hosts allowed besides the browsers' push services (tests only), comma-separated host:port. */
+  PUSH_EXTRA_HOSTS: z.string().default(""),
   // ---- Hosted agent ("the brain"). Each provider is used only if its key is set.
   /** CheaperInference key (ci_live_...): the first choice for every role. */
   CHEAP_INFERENCE: z.string().optional(),

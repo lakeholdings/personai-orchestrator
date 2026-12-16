@@ -10,6 +10,7 @@
  */
 import type { Ctx } from "../context.js";
 import { orgEvent } from "../store/orgEvents.js";
+import { notifyAccount } from "../push/notify.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
@@ -296,6 +297,15 @@ export class TaskRun {
     await this.event("finished", { status, credits: Math.round(this.spent * 100) / 100 });
     if (status !== "waiting_for_you") {
       void orgEvent(this.ctx, this.task.account_id, "task.finished", { device_id: this.task.device_id, data: { task_id: this.task.id, status, steps: this.steps, credits: Math.round(this.spent * 100) / 100 } });
+      // Longer tasks tell the person's phone when they end (docs/push.md); short ones were watched.
+      if (Date.now() - new Date(this.task.created_at).getTime() >= 20_000) {
+        void notifyAccount(this.ctx, this.task.account_id, {
+          title: status === "done" ? "Task done" : status === "cancelled" ? "Task stopped" : "Task didn't finish",
+          body: (summary.trim() || this.task.prompt).slice(0, 300),
+          url: `/replay?task=${this.task.id}`,
+          tag: this.task.id,
+        });
+      }
     }
   }
 
@@ -449,6 +459,7 @@ export class TaskRun {
       const message = String(args.message ?? "The assistant needs you.");
       const asked = await this.pcTask({ op: "ask", reason: String(args.reason ?? "other"), message });
       await this.event("ask", { reason: String(args.reason ?? "other"), message: message.slice(0, 300) });
+      void notifyAccount(this.ctx, this.task.account_id, { title: "person.ai needs you", body: message.slice(0, 300), url: `/replay?task=${this.task.id}`, tag: this.task.id, urgency: "high" });
       if (!asked) throw new StopTask("waiting_for_you", message);
       await updateTask(this.ctx.db, this.task.id, { status: "waiting_for_you" });
       const deadline = Date.now() + this.limits.askTimeoutS * 1000;

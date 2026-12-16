@@ -14,6 +14,7 @@ import { bearer, type Ctx } from "../context.js";
 import { checkUserToken } from "../store/userTokens.js";
 import { sha256Hex } from "../util/crypto.js";
 import { deviceAuth } from "./device.js";
+import { notifyAccount } from "../push/notify.js";
 
 const Create = z.object({
   id: z.string().regex(/^apr_[A-Za-z0-9_-]{6,80}$/),
@@ -124,6 +125,15 @@ export async function approvalRoutes(app: FastifyInstance, ctx: Ctx) {
       const own = await ctx.db.query<{ device_id: string }>(`select device_id from approvals where id = $1`, [a.id]);
       if (own.rows[0]?.device_id !== d.id) return reply.code(409).send({ error: "conflict" });
       void orgEvent(ctx, d.account_id, "approval.requested", { actor: a.key_id, device_id: d.id, data: { approval_id: a.id, kind: a.kind, category: a.category ?? null, client: a.client, expires_at: a.expires_at } });
+      // The owner's phone, even when the remote isn't open (docs/push.md).
+      void notifyAccount(ctx, d.account_id, {
+        title: `Approve on ${d.name}?`,
+        body: `${a.title}${a.client ? `\nAsked by ${a.client}` : ""}`,
+        url: `/remote#approvals`,
+        tag: a.id,
+        urgency: "high",
+        ttl_s: Math.max(30, a.expires_at - nowS()),
+      }, { approversOnly: true });
       return { id: a.id, approve_url: `${approveBase}?id=${encodeURIComponent(a.id)}` };
     });
 

@@ -11,6 +11,7 @@
  */
 import type { FastifyInstance } from "fastify";
 import type { Ctx } from "../context.js";
+import { APPLE180_PNG, BADGE96_PNG, ICON192_PNG, ICON512_PNG, MASK512_PNG } from "./remoteIcons.js";
 
 const ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#FF5A3C"/><g transform="translate(10.937 9.905) scale(0.6878)"><path d="M20 22 L20 56 L28.5 47.5 L34 59 L40.5 56 L35 44.5 L47 44.5 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.5" stroke-linejoin="round"/><circle cx="20" cy="11" r="6.5" fill="#FFFFFF"/></g></svg>`;
 
@@ -22,8 +23,40 @@ const MANIFEST = JSON.stringify({
   display: "standalone",
   background_color: "#121110",
   theme_color: "#121110",
-  icons: [{ src: "/remote/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any maskable" }],
+  icons: [
+    { src: "/remote/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+    { src: "/remote/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+    { src: "/remote/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+    { src: "/remote/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" },
+  ],
 });
+
+/**
+ * The phone remote's service worker: shows notifications (docs/push.md) and opens the right page
+ * when one is tapped. It caches nothing.
+ */
+const SW_JS = String.raw`
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("push", (e) => {
+  let m = {};
+  try { m = e.data ? e.data.json() : {}; } catch (_) { m = { body: e.data ? e.data.text() : "" }; }
+  const opts = { body: m.body || "", data: { url: m.url || "/remote" }, icon: "/remote/icon-192.png", badge: "/remote/badge.png" };
+  if (m.tag) { opts.tag = m.tag; opts.renotify = true; }
+  e.waitUntil(self.registration.showNotification(m.title || "person.ai", opts));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const url = new URL((e.notification.data && e.notification.data.url) || "/remote", self.location.origin);
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const w of wins) {
+      if (new URL(w.url).pathname === url.pathname) { await w.focus(); w.postMessage({ type: "opened", url: url.href }); return; }
+    }
+    await self.clients.openWindow(url.href);
+  })());
+});
+`;
 
 export async function remoteRoutes(app: FastifyInstance, ctx: Ctx) {
   const html = (body: string) => (_req: unknown, reply: import("fastify").FastifyReply) =>
@@ -33,6 +66,15 @@ export async function remoteRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get("/remote/info", async () => ({ test_mode: ctx.config.TEST_MODE, password: Boolean(ctx.config.TEST_CONSOLE_PASSWORD) }));
   app.get("/remote/manifest.webmanifest", async (_req, reply) => reply.header("content-type", "application/manifest+json").send(MANIFEST));
   app.get("/remote/icon.svg", async (_req, reply) => reply.header("content-type", "image/svg+xml").header("cache-control", "public, max-age=86400").send(ICON));
+  const png = (b: Buffer) => async (_req: unknown, reply: import("fastify").FastifyReply) => reply.header("content-type", "image/png").header("cache-control", "public, max-age=86400").send(b);
+  app.get("/remote/icon-192.png", png(ICON192_PNG));
+  app.get("/remote/icon-512.png", png(ICON512_PNG));
+  app.get("/remote/icon-maskable-512.png", png(MASK512_PNG));
+  app.get("/remote/apple-touch-icon.png", png(APPLE180_PNG));
+  app.get("/remote/badge.png", png(BADGE96_PNG));
+  app.get("/remote/sw.js", async (_req, reply) =>
+    reply.header("content-type", "text/javascript; charset=utf-8").header("cache-control", "no-cache").header("service-worker-allowed", "/").send(SW_JS),
+  );
 }
 
 /** Shared by both pages: sign-in with a token from the website, or the test console's cookie. */
@@ -110,7 +152,7 @@ export const REMOTE_HTML = String.raw`<!DOCTYPE html>
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/remote/manifest.webmanifest">
 <link rel="icon" href="/remote/icon.svg">
-<link rel="apple-touch-icon" href="/remote/icon.svg">
+<link rel="apple-touch-icon" href="/remote/apple-touch-icon.png">
 <title>person.ai remote</title>
 <style>
 ${BASE_CSS}
@@ -157,6 +199,15 @@ label.tog { display:flex; gap:6px; align-items:center; font-size:13px; color:var
 .mem { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); }
 .mem button { padding:6px 10px; font-size:13px; }
 a.hist { display:block; padding:10px 0; border-bottom:1px solid var(--line); color:var(--paper); text-decoration:none; }
+#aprs { margin:6px 10px 0; display:grid; gap:8px; }
+#aprs[hidden] { display:none; }
+.aprhead { font-size:13px; font-weight:650; color:var(--coral); letter-spacing:.02em; text-transform:uppercase; }
+.apr { border:1px solid var(--coral); border-radius:14px; padding:12px; background:#24120e; display:grid; gap:6px; }
+.apr pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:13px; background:var(--night); border-radius:8px; padding:8px; max-height:140px; overflow:auto; }
+.apr img { width:100%; max-height:200px; object-fit:contain; border-radius:8px; background:#000; }
+.apr .row button { flex:1; padding:12px; font-weight:650; }
+.apr .ok { background:var(--ok); color:#06150e; }
+#notif .row { margin-top:8px; }
 </style>
 </head>
 <body>
@@ -167,6 +218,7 @@ a.hist { display:block; padding:10px 0; border-bottom:1px solid var(--line); col
 </header>
 <div id="screen"><div class="empty" id="empty">Pick a computer and press Talk. You'll see its screen here.</div><img id="img" alt="" hidden><div id="ping"></div></div>
 <div id="status"><span id="st">Not connected</span><span id="usage"></span></div>
+<div id="aprs" hidden aria-live="polite"></div>
 <div id="log" aria-live="polite"></div>
 <div id="controls">
   <div class="row">
@@ -196,6 +248,9 @@ a.hist { display:block; padding:10px 0; border-bottom:1px solid var(--line); col
   <div id="mems"></div>
   <div class="row" style="margin-top:8px"><input type="text" id="newmem" placeholder="Add something to remember"><button id="addmem">Add</button></div>
   <div class="row" style="margin-top:8px"><button id="resetmem">Reset memory</button></div>
+  <h2>Notifications</h2>
+  <div id="notif"><p class="mute">Checking...</p></div>
+  <div id="notifmsg" class="mute"></div>
   <h2>Recent sessions</h2>
   <div id="hist"></div>
 </div>
@@ -406,7 +461,7 @@ $("send").onclick = async () => {
 $("text").onkeydown = (e) => { if (e.key === "Enter") $("send").onclick(); };
 
 // ---- settings: standing instructions, memory, history
-$("more").onclick = async () => { $("panel").classList.add("open"); await loadProfile(); await loadHistory(); };
+$("more").onclick = async () => { $("panel").classList.add("open"); pushState(); await loadProfile(); await loadHistory(); };
 $("close").onclick = () => $("panel").classList.remove("open");
 async function loadProfile(keepText) {
   const dev = $("dev").value; if (!dev) return;
@@ -436,7 +491,103 @@ async function loadHistory() {
   ].sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 15);
   $("hist").innerHTML = items.map((i) => '<a class="hist" href="' + i.href + '">' + esc(i.label) + '<br><span class="mute">' + new Date(i.at).toLocaleString() + "</span></a>").join("") || '<p class="mute">No sessions yet.</p>';
 }
-loadDevices();
+// ---- approvals: any AI's "are you sure?" step on any of your computers waits for you here
+let aprSig = null;
+async function loadApprovals(force) {
+  if (document.visibilityState !== "visible" || !auth.token) return;
+  let r;
+  try { r = await api("GET", "/v1/approvals"); } catch { return; }
+  if (r.status !== 200) return;
+  const list = (r.data && r.data.approvals) || [];
+  const sig = list.map((a) => a.id).join(",");
+  if (sig === aprSig && force !== true) return;
+  const fresh = aprSig !== null && list.some((a) => !aprSig.split(",").includes(a.id));
+  aprSig = sig;
+  const box = $("aprs");
+  box.hidden = !list.length;
+  box.innerHTML = list.length ? '<div class="aprhead">Waiting for your OK</div>' + list.map((a) =>
+    '<div class="apr"><b>' + esc(a.title) + '</b><div class="mute">' + esc(a.client || "An AI") + " on " + esc(a.device_name) + (a.window ? " · " + esc(a.window) : "") + "</div>" +
+    (a.command ? "<pre>" + esc(a.command) + "</pre>" : "") + (a.prompt_text ? "<pre>" + esc(a.prompt_text) + "</pre>" : "") +
+    (a.image ? '<img alt="The screen when it asked" src="data:' + esc(a.image.mime) + ";base64," + esc(a.image.base64) + '">' : "") +
+    '<div class="row"><button data-apr="' + esc(a.id) + '" data-d="deny">Deny</button><button class="ok" data-apr="' + esc(a.id) + '" data-d="approve">Approve</button></div></div>').join("") : "";
+  for (const b of box.querySelectorAll("button[data-apr]")) b.onclick = async () => {
+    for (const x of box.querySelectorAll('button[data-apr="' + b.dataset.apr + '"]')) x.disabled = true;
+    const d = await api("POST", "/v1/approvals/" + encodeURIComponent(b.dataset.apr) + "/decide", { decision: b.dataset.d }).catch(() => ({ status: 0, data: {} }));
+    if (d.status === 200) note(b.dataset.d === "approve" ? "Approved. The computer goes ahead." : "Denied. The computer won't do it.");
+    else note(d.status === 409 ? "That was already decided or ran out of time." : (d.data && d.data.message) || "Couldn't send your answer.", true);
+    loadApprovals(true);
+  };
+  if (fresh && navigator.vibrate) navigator.vibrate([60, 40, 60]);
+  if (list.length && location.hash === "#approvals") box.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+setInterval(() => loadApprovals(), 4000);
+document.addEventListener("visibilitychange", () => loadApprovals());
+
+// ---- notifications on this phone (Web Push): approvals and long tasks, even with the page closed
+const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+function keyBytes(b64u) { const s = atob(b64u.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64u.length + 3) % 4)); return Uint8Array.from(s, (c) => c.charCodeAt(0)); }
+async function swReg() {
+  if (!("serviceWorker" in navigator)) return null;
+  try { await navigator.serviceWorker.register("/remote/sw.js", { scope: "/remote" }); return await navigator.serviceWorker.ready; } catch { return null; }
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => { if (e.data && e.data.type === "opened") loadApprovals(true); });
+async function pushState() {
+  const box = $("notif"); $("notifmsg").textContent = "";
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    box.innerHTML = isIos && !standalone
+      ? '<p class="mute">On iPhone, add person.ai to your Home Screen first (Share, then Add to Home Screen). Open it from there and turn notifications on.</p>'
+      : '<p class="mute">This browser can\'t show notifications.</p>';
+    return;
+  }
+  const key = await fetch("/v1/push/key").then((r) => r.json()).catch(() => ({}));
+  if (!key.enabled) { box.innerHTML = '<p class="mute">Notifications aren\'t set up on this server.</p>'; return; }
+  const reg = await swReg();
+  const sub = reg && (await reg.pushManager.getSubscription().catch(() => null));
+  let on = false;
+  if (sub) { const r = await api("GET", "/v1/push/subscriptions?endpoint=" + encodeURIComponent(sub.endpoint)).catch(() => null); on = !!(r && r.data && r.data.on); }
+  box.innerHTML = on
+    ? '<p>Notifications are on for this phone.</p><div class="row"><button id="ntest">Send a test</button><button id="noff">Turn off</button></div>'
+    : '<p class="mute">Get a notification when an AI needs your OK on one of your computers, or a long task finishes, even with this page closed.</p><button class="primary" id="non">Turn on notifications</button>';
+  if ($("non")) $("non").onclick = pushOn;
+  if ($("noff")) $("noff").onclick = pushOff;
+  if ($("ntest")) $("ntest").onclick = async () => {
+    const r = await api("POST", "/v1/push/test");
+    $("notifmsg").textContent = r.status === 200 && r.data.sent ? "Sent. It should show up in a few seconds." : "Couldn't reach this phone. Try turning notifications off and on.";
+  };
+}
+async function pushOn() {
+  const msg = $("notifmsg");
+  if (Notification.permission === "denied") { msg.textContent = "Notifications are blocked for this site. Allow them in your browser or phone settings, then try again."; return; }
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") { msg.textContent = "Notifications weren't allowed."; return; }
+  const reg = await swReg();
+  if (!reg) { msg.textContent = "This browser couldn't start notifications."; return; }
+  const key = await fetch("/v1/push/key").then((r) => r.json());
+  let sub;
+  try {
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key.public_key) });
+  } catch {
+    // Subscribed earlier with another server key: start over.
+    const old = await reg.pushManager.getSubscription(); if (old) await old.unsubscribe();
+    try { sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key.public_key) }); }
+    catch { msg.textContent = "This browser couldn't turn notifications on."; return; }
+  }
+  const j = sub.toJSON();
+  const r = await api("POST", "/v1/push/subscriptions", { endpoint: j.endpoint, keys: j.keys });
+  if (r.status !== 201) { msg.textContent = (r.data && r.data.message) || "Couldn't turn notifications on."; return; }
+  await pushState();
+  $("notifmsg").textContent = "On. Try Send a test.";
+}
+async function pushOff() {
+  const reg = await swReg();
+  const sub = reg && (await reg.pushManager.getSubscription());
+  if (sub) { await api("DELETE", "/v1/push/subscriptions", { endpoint: sub.endpoint }); await sub.unsubscribe().catch(() => {}); }
+  await pushState();
+}
+swReg();
+
+loadDevices().then(() => loadApprovals());
 </script>
 </body>
 </html>`;
