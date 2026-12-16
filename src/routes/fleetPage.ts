@@ -279,7 +279,7 @@ async function asOrg(method, path, body) {
 async function showApprovals() {
   const r = await asOrg("GET", "/v1/approvals");
   const list = r.data.approvals || [];
-  $("body").innerHTML = '<p class="note">"Are you sure?" requests from the fleet\'s PCs. With no one at the PC, they come here and to the owners\' and admins\' phones. Unanswered requests expire and never run.</p>' +
+  $("body").innerHTML = '<p class="note">"Are you sure?" requests from the fleet\'s PCs. With no one at the PC, they come here for the organization\'s owners and admins. Unanswered requests expire and never run.</p>' +
     (list.length ? list.map((a) => '<div class="stat" style="margin-bottom:10px"><b style="font-size:17px">' + esc(a.title) + '</b><span>' + esc(a.device_name) + " · " + esc(a.client) + " · " + esc(a.kind) + "</span>" +
       (a.image ? '<img style="display:block;max-width:100%;margin:10px 0;border-radius:10px" src="data:' + esc(a.image.mime) + ";base64," + a.image.base64 + '">' : "") +
       '<div class="bar" style="margin-top:10px"><button class="primary" data-ap="' + esc(a.id) + '" data-d="approve">Approve</button><button class="danger" data-ap="' + esc(a.id) + '" data-d="deny">Deny</button></div></div>').join("")
