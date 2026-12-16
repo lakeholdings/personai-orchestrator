@@ -9,9 +9,12 @@
  * - If a model provider fails, the role moves to the next provider in the router's list.
  */
 import type { Ctx } from "../context.js";
+import { orgEvent } from "../store/orgEvents.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
+import { Moderator } from "../moderation/policy.js";
+import { checkCreditsLow, expireAllMonthly } from "../billing.js";
 import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
 
@@ -151,6 +154,7 @@ export class TaskRun {
     const credits = Math.round(usd * this.limits.markup * 100 * 10_000) / 10_000;
     this.spent += credits;
     await chargeModelUse(this.ctx.db, { account_id: this.task.account_id, task_id: this.task.id, credits, cost_usd: usd, model: choice.model });
+    void checkCreditsLow(this.ctx, this.task.account_id).catch(() => {});
     await this.event("model", { role, model: choice.model, credits, tokens_in: usage.input + usage.cache_read + usage.cache_write, tokens_out: usage.output, ...(ms !== undefined ? { ms } : {}) });
     if (this.spent >= this.limits.maxCreditsPerTask) {
       throw new StopTask("failed", `This task reached its limit of ${this.limits.maxCreditsPerTask} credits.`);
@@ -290,6 +294,9 @@ export class TaskRun {
     }
     await updateTask(this.ctx.db, this.task.id, { status, error, summary: summary.trim(), steps: this.steps, finished: status !== "waiting_for_you" });
     await this.event("finished", { status, credits: Math.round(this.spent * 100) / 100 });
+    if (status !== "waiting_for_you") {
+      void orgEvent(this.ctx, this.task.account_id, "task.finished", { device_id: this.task.device_id, data: { task_id: this.task.id, status, steps: this.steps, credits: Math.round(this.spent * 100) / 100 } });
+    }
   }
 
   /** The actor loop. Returns the actor's summary once the checker agrees it's done. */
@@ -493,13 +500,17 @@ export class TaskRun {
 /** Starts and tracks running tasks on this server copy. */
 export class AgentService {
   private running = new Map<string, AbortController>();
+  /** Screens plain-language requests before they reach a PC (docs/moderation.md). */
+  readonly moderator: Moderator;
 
   constructor(
     private ctx: Ctx,
     readonly router: Router,
     private limits: AgentLimits,
     private makeComputer?: (task: TaskRow) => Computer,
-  ) {}
+  ) {
+    this.moderator = new Moderator(router, ctx.log);
+  }
 
   start(task: TaskRow): Promise<void> {
     const ac = new AbortController();
@@ -520,6 +531,51 @@ export class AgentService {
 
   isRunning(taskId: string) {
     return this.running.has(taskId);
+  }
+
+  private timer?: NodeJS.Timeout;
+  private lastExpiry = 0;
+
+  /**
+   * Restart safety with more than one server copy: each copy marks the tasks it is running as
+   * alive every 30 s, and any copy fails tasks nobody has touched for `staleS` seconds (their
+   * server stopped). A failed task is never re-run, so no step runs twice.
+   */
+  startHousekeeping(everyMs = 30_000, staleS = 180) {
+    if (this.timer) return;
+    const tick = async () => {
+      const ids = [...this.running.keys()];
+      if (ids.length) await this.ctx.db.query(`update agent_tasks set updated_at = now() where id = any($1::text[])`, [ids]);
+      const n = await this.sweep(staleS);
+      if (n) this.ctx.log.warn({ tasks: n }, "failed tasks whose server stopped");
+      if (Date.now() - this.lastExpiry > 3600_000) {
+        this.lastExpiry = Date.now();
+        const e = await expireAllMonthly(this.ctx.db);
+        if (e) this.ctx.log.info({ accounts: e }, "expired last month's free credits");
+      }
+    };
+    this.timer = setInterval(() => void tick().catch((e) => this.ctx.log.error({ err: (e as Error).message }, "task housekeeping failed")), everyMs);
+    this.timer.unref();
+  }
+
+  stopHousekeeping() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  /** Fails tasks that no server copy is keeping alive. Returns how many. */
+  async sweep(staleS = 180): Promise<number> {
+    const ids = [...this.running.keys()];
+    const r = await this.ctx.db.query<{ id: string }>(
+      `update agent_tasks set status = 'failed', error = 'The server restarted during this task. Nothing was repeated; check the computer and start it again if needed.',
+              updated_at = now(), finished_at = now()
+        where status in ('queued','running','waiting_for_you') and updated_at < now() - make_interval(secs => $1)
+          and not (id = any($2::text[]))
+        returning id`,
+      [staleS, ids],
+    );
+    for (const row of r.rows) await addEvent(this.ctx.db, row.id, "finished", { status: "failed", reason: "server_restarted" }).catch(() => {});
+    return r.rowCount ?? 0;
   }
 }
 

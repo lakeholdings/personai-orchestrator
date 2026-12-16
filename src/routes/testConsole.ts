@@ -36,13 +36,19 @@ export async function ensureTestAccount(ctx: Ctx): Promise<string> {
     });
     const now = new Date();
     await setEntitlements(ctx.db, TEST_ACCOUNT, {
-      plan: "personai_99_monthly", status: "active",
+      plan: "plus", status: "active",
       current_period_start: now.toISOString(),
       current_period_end: new Date(now.getTime() + 365 * 86400_000).toISOString(),
-      grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 5,
-      hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(),
+      grace_ends_at: null, cancel_at_period_end: false, computers_allowed: 10,
+      hosted_ai: {}, byok_allowed: false, max_file_mb: 512, source_event_at: now.toISOString(), concurrent_tasks: 3,
     });
   }
+  // The test account is on Plus (freemium): 10 computers, 3 tasks at once. Older test servers catch up here.
+  await ctx.db.query(
+    `update entitlements set plan = 'plus', computers_allowed = greatest(computers_allowed, 10), concurrent_tasks = greatest(concurrent_tasks, 3)
+      where account_id = $1`,
+    [TEST_ACCOUNT],
+  );
   if (ctx.config.TEST_WELCOME_CREDITS > 0) {
     await grantCredits(ctx.db, TEST_ACCOUNT, ctx.config.TEST_WELCOME_CREDITS, "grant", "test-welcome");
   }
@@ -119,13 +125,24 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx, agent?: 
   );
 
   /** Makes sure the test account exists with an active plan, and signs the console in as it. */
-  app.post("/test/api/session", { preHandler: apiGuard }, async () => {
+  app.post<{ Querystring: { as?: string } }>("/test/api/session", { preHandler: apiGuard }, async (req, reply) => {
     await ensureTestAccount(ctx);
-    const t = await mintUserToken(ctx.db, { account_id: TEST_ACCOUNT, session_id: "test-console", scopes: ["owner", "approve"] });
+    // ?as=<name>: another test person (their own account, no computers), for organization and
+    // tenant-isolation checks. Without it: the one test account.
+    let account = TEST_ACCOUNT;
+    if (req.query.as) {
+      const slug = req.query.as.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
+      if (!slug) return reply.code(400).send({ error: "bad_request" });
+      account = `acct_test_${slug}`;
+      if (!(await getAccount(ctx.db, account))) {
+        await upsertAccount(ctx.db, { id: account, email: `${slug}@person.ai.local`, display_name: req.query.as.slice(0, 60), status: "active", stripe_customer_id: null });
+      }
+    }
+    const t = await mintUserToken(ctx.db, { account_id: account, session_id: `test-console:${account}`, scopes: ["owner", "approve"] });
     return {
       token: t.token,
       expires_at: t.expires_at,
-      account_id: TEST_ACCOUNT,
+      account_id: account,
       backend_url: ctx.config.PUBLIC_API_URL,
       relay_url: ctx.config.RELAY_PUBLIC_URL,
       mcp_url: ctx.config.MCP_PUBLIC_URL,

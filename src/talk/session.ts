@@ -3,11 +3,13 @@
  * the computer, risky steps are checked by the careful model first, long jobs are handed to the
  * hosted agent, and live minutes are metered.
  */
+import { Moderator, refusal, type Verdict } from "../moderation/policy.js";
 import WebSocket from "ws";
 import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "../agent/computer.js";
 import { parseJson, type AgentService } from "../agent/runner.js";
 import type { Router } from "../agent/router.js";
+import { checkCreditsLow, taskSlotProblem } from "../billing.js";
 import { createTask, creditBalance, getTask } from "../agent/store.js";
 import type { Part } from "../agent/types.js";
 import { randomString } from "../util/crypto.js";
@@ -232,6 +234,9 @@ const DO_STEPS: LiveFunction = {
   },
 };
 
+/** Said during a countdown, these stop the step (the app also stops it on mouse, keyboard, Esc or its Stop button). */
+const STOP_WORDS = /\b(stop|cancel|wait|hold on|don'?t|do not|no+)\b/i;
+
 export interface TalkDeps {
   ctx: Ctx;
   router: Router;
@@ -258,6 +263,13 @@ export class TalkSession {
   private uiTree?: { window?: string; tree: unknown };
   private youBuf = "";
   private aiBuf = "";
+  /** The moderation verdict on what the person last said or typed; actions wait for it. */
+  private modGate: Promise<Verdict> | null = null;
+  /** Risky steps counting down right now: saying "stop" cancels them. */
+  private counting = new Set<string>();
+  /** The wait for the PC's app is over (it's driven through MCP); a late join is refused. */
+  private joinClosed = false;
+  private moderator?: Moderator;
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
   private taskId?: string;
@@ -314,7 +326,9 @@ export class TalkSession {
     const leg = new Leg(ws, role);
     if (this.state === "ended") return leg.close(4000, "ended");
     if ((role !== "computer" && this.voice) || (role !== "voice" && this.compLeg)) return leg.close(4001, "already connected");
-    if (role === "computer" && this.state !== "waiting" && this.state !== "starting") return leg.close(4002, "not needed");
+    // Once the server has started driving the PC through MCP, a late app is turned away, so no
+    // step can run on both paths.
+    if (role === "computer" && ((this.state !== "waiting" && this.state !== "starting") || this.joinClosed)) return leg.close(4002, "not needed");
     if (role !== "computer") this.voice = leg;
     if (role !== "voice") this.compLeg = leg;
     let helloSeen = false;
@@ -389,6 +403,7 @@ export class TalkSession {
         this.log("actions_dropped", { dropped: dropped.slice(0, 20) });
         leg.send({ type: "error", code: "bad_action", message: `Ignored actions: ${dropped.join("; ").slice(0, 500)}` });
       }
+      if (this.computer || this.joinClosed) return leg.close(4002, "not needed");
       this.computer = new AppComputer(leg, actions.length ? actions : DEFAULT_ACTIONS);
       this.joinWaiter?.();
     }
@@ -407,6 +422,7 @@ export class TalkSession {
     });
     this.joinWaiter = undefined;
     if (this.computer) return;
+    this.joinClosed = true;
     // The app didn't join: drive the computer through MCP.
     const c = new McpComputer(this.deps.makeComputer?.(this.row.account_id, this.row.device_id) ?? new Computer(this.deps.ctx, this.row.account_id, this.row.device_id));
     await c.open();
@@ -461,7 +477,14 @@ export class TalkSession {
     this.gemini = g;
     g.on("audio", (pcm) => this.spoken && this.voice?.sendBinary(BIN.SPEECH, pcm));
     g.on("input_transcript", (text, final) => {
-      if (final) this.youBuf += text;
+      if (this.counting.size && STOP_WORDS.test(text)) {
+        for (const id of [...this.counting]) this.computer?.cancel(id);
+        this.log("countdown_cancelled", { by: "voice", steps: this.counting.size });
+      }
+      if (final) {
+        this.youBuf += text;
+        this.screen(this.youBuf);
+      }
       this.broadcast({ type: "transcript", who: "you", text, final });
     });
     g.on("output_transcript", (text) => {
@@ -554,6 +577,7 @@ export class TalkSession {
       case "text":
         this.recent.push(`Person (typed): ${m.text}`);
         this.log("you", { text: m.text, typed: true });
+        this.screen(m.text);
         return this.gemini?.sendText(m.text);
       case "activity":
         return this.gemini?.activity(m.state);
@@ -623,7 +647,37 @@ export class TalkSession {
     }
   }
 
+  /**
+   * Moderation (docs/moderation.md): screen what the person just said or typed. Actions wait for
+   * the verdict, so a refused request never reaches the PC; the refusal holds until they ask
+   * for something else.
+   */
+  private screen(text: string) {
+    this.moderator ??= this.deps.agent?.moderator ?? new Moderator(this.deps.router, this.deps.ctx.log);
+    const p: Promise<Verdict> = this.moderator.check(text).then((v) => {
+      if (!v.allow && this.modGate === p && this.state === "live") {
+        const body = refusal(v);
+        this.log("moderation", { category: v.category, reason: v.reason ?? null });
+        this.computer?.overlay("show_card", { title: "person.ai can't do that", body });
+        if (this.row.origin === "remote" && this.voice && this.voice !== this.compLeg) this.voice.send({ type: "overlay", op: "show_card", args: { title: "person.ai can't do that", body } });
+        this.gemini?.sendNote(`[person.ai policy: ${body} Tell the person that in one short sentence and take no action for this request.]`, true);
+      }
+      return v;
+    });
+    this.modGate = p;
+  }
+
+  private async screened(): Promise<Record<string, unknown> | null> {
+    const v = await this.modGate;
+    return v && !v.allow ? { ok: false, refused: true, error: refusal(v) } : null;
+  }
+
   private async handleCall(c: { id: string; name: string; args: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    const acts = ["hand_off_task", "do_steps", "remember"].includes(c.name) || this.computer?.actions.find((a) => a.name === c.name)?.kind === "act";
+    if (acts) {
+      const no = await this.screened();
+      if (no) return no;
+    }
     switch (c.name) {
       case "get_ui_tree": {
         if (!this.uiTree) return { ok: false, error: "No accessibility snapshot yet." };
@@ -731,7 +785,17 @@ export class TalkSession {
     const computer = this.computer!;
     // After a tap on the phone, the MCP path runs at once; the app still counts down for anyone at the PC.
     const secs = risky && !(tapped && computer.kind === "mcp") ? this.countdownS : 0;
-    if (computer.kind === "app" || !secs) return computer.run(id, name, args, secs || undefined);
+    if (!secs) return computer.run(id, name, args, undefined);
+    this.counting.add(id);
+    try {
+      return await this.countdownThenRun(computer, id, name, args, secs);
+    } finally {
+      this.counting.delete(id);
+    }
+  }
+
+  private async countdownThenRun(computer: NonNullable<TalkSession["computer"]>, id: string, name: string, args: Record<string, unknown>, secs: number): Promise<Outcome> {
+    if (computer.kind === "app") return computer.run(id, name, args, secs);
     let cancelled = false;
     const prev = computer.cancel.bind(computer);
     computer.cancel = (cid: string) => {
@@ -771,6 +835,7 @@ export class TalkSession {
         const usd = router.cost(choice, r.usage);
         const credits = Math.round(usd * this.cfg.CREDIT_MARKUP * 100 * 10_000) / 10_000;
         await chargeTalkModel(this.deps.ctx.db, this.row, { credits, cost_usd: usd, model: choice.model });
+        void checkCreditsLow(this.deps.ctx, this.row.account_id).catch(() => {});
         if (r.refused) {
           errors.push(`${choice.model}: declined`);
           continue;
@@ -855,10 +920,8 @@ export class TalkSession {
     await agent.router.prepare();
     if (!agent.router.ready) return { ok: false, error: "The careful assistant has no AI models set up yet." };
     if (!(await this.taskDone())) return { ok: false, error: "A task is already running. Check task_status or cancel it." };
-    const busy = await this.deps.ctx.db.query(
-      `select 1 from agent_tasks where device_id = $1 and status in ('queued','running','waiting_for_you') limit 1`, [this.row.device_id],
-    );
-    if (busy.rows.length) return { ok: false, error: "Another task is already running on this computer." };
+    const slot = await taskSlotProblem(this.deps.ctx.db, this.row.account_id, this.row.device_id);
+    if (slot) return { ok: false, error: slot };
     if (!(await this.deps.ctx.hub.isOnline(this.row.device_id))) return { ok: false, error: "The computer is offline." };
     const task = await createTask(this.deps.ctx.db, { account_id: this.row.account_id, device_id: this.row.device_id, prompt: goal.slice(0, 4000) });
     this.taskId = task.id;
@@ -920,6 +983,7 @@ export class TalkSession {
       speech_seconds: Math.round(this.speech * 100) / 100, billed_seconds: Math.round(this.billed * 100) / 100,
       tokens: this.tokens, cost_usd: this.costUsd, credits, ref: `talk:${this.id}:m${this.tick}`, model: this.model,
     }).catch((e) => this.deps.ctx.log.error({ talk: this.id, err: (e as Error).message }, "talk metering failed"));
+    if (credits > 0) void checkCreditsLow(this.deps.ctx, this.row.account_id).catch(() => {});
     if (final) return;
     const free = this.freeLeft();
     this.broadcast({ type: "usage", speech_seconds: Math.round(this.speech), credits_used: Math.round(this.billed / 60 * this.cfg.TALK_CREDITS_PER_MINUTE * 100) / 100, free_seconds_left: Math.floor(free) });

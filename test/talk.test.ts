@@ -6,6 +6,7 @@ import { Router } from "../src/agent/router.js";
 import { creditBalance, grantCredits } from "../src/agent/store.js";
 import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/agent/types.js";
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
+import { MODERATION_SYSTEM } from "../src/moderation/policy.js";
 import { BIN } from "../src/talk/protocol.js";
 import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
 
@@ -14,6 +15,11 @@ class FakeChecker implements Provider {
   name = "anthropic" as const;
   checks: string[] = [];
   async once(_c: ModelChoice, system: string, user: Part[]) {
+    if (system === MODERATION_SYSTEM) {
+      const t = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+      const no = /phishing/i.test(t);
+      return { text: JSON.stringify(no ? { allow: false, category: "fraud", reason: "Phishing emails deceive people" } : { allow: true }), usage: { input: 100, output: 10, cache_read: 0, cache_write: 0 } };
+    }
     if (system !== TALK_CHECK_SYSTEM) throw new Error("unexpected prompt");
     const text = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
     this.checks.push(text);
@@ -185,6 +191,14 @@ describe("Talk mode from the desktop app", () => {
     expect(await live.response("s3")).toMatchObject({ ok: false, status: "cancelled" });
     expect(checker.checks.length).toBe(3);
 
+    // Saying "stop" during the countdown cancels the step on the PC.
+    live.toolCall("s5", "click", { element: "Send" });
+    await c.next("action", (m) => m.id === "s5");
+    live.push({ serverContent: { inputTranscription: { text: "no stop" } } });
+    await c.next("cancel_action", (m) => m.id === "s5");
+    c.send({ type: "action_result", id: "s5", ok: false, status: "cancelled" });
+    expect(await live.response("s5")).toMatchObject({ ok: false, status: "cancelled" });
+
     // send_chat is a send by name, even without effect.
     live.toolCall("s4", "send_chat", { window: "Slack", to: "#general", text: "hi" });
     expect(await live.response("s4")).toMatchObject({ ok: false, blocked: true });
@@ -210,6 +224,38 @@ describe("Talk mode from the desktop app", () => {
     live.toolCall("r2", "click", { x: 1, y: 2 });
     expect(await live.response("r2")).toMatchObject({ ok: false, status: "paused" });
     c.close();
+  });
+
+  it("refuses a request against the usage policy before any PC action, typed or spoken", async () => {
+    const { c } = await appSession();
+    c.send({ type: "text", text: "Send phishing emails to everyone in my contacts" });
+    live.toolCall("x1", "open_app", { target: "Outlook" });
+    expect(await live.response("x1")).toMatchObject({ ok: false, refused: true });
+    expect((await live.response("x1")).error).toContain("Phishing emails deceive people");
+    expect(await c.next("overlay")).toMatchObject({ op: "show_card", args: { title: "person.ai can't do that" } });
+    live.toolCall("x2", "do_steps", { steps: [{ action: "press_keys", keys: "ctrl+n" }] });
+    expect(await live.response("x2")).toMatchObject({ ok: false, refused: true });
+    expect(c.msgs.some((m) => m.type === "action")).toBe(false);
+    // The next request is allowed again.
+    live.push({ serverContent: { inputTranscription: { text: "open Calculator" } } });
+    await c.next("transcript");
+    live.toolCall("x3", "open_app", { target: "Calculator" });
+    expect(await c.next("action")).toMatchObject({ id: "x3", name: "open_app" });
+    c.close();
+  });
+
+  it("hands a long job to the hosted agent, holds its own actions meanwhile, and reports the end", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const { c } = await appSession();
+    live.toolCall("h1", "hand_off_task", { goal: "Do my expense report from the receipts folder" });
+    const r = await live.response("h1");
+    expect(r).toMatchObject({ ok: true });
+    expect(await c.next("task")).toMatchObject({ task_id: r.task_id, status: "running" });
+    // The fake models can't plan, so the task stops; Talk hears about it either way.
+    await c.next("task", (m) => ["failed", "done", "cancelled"].includes(m.status));
+    await waitFor(async () => live.received.some((m) => JSON.stringify(m.clientContent ?? "").includes("handed-off task")), 6000);
+    c.close();
+    await pc.close();
   });
 
   it("uses the app's own action list and the accessibility tree", async () => {
@@ -304,8 +350,15 @@ describe("Talk mode from a phone or browser", () => {
     expect(decls.some((f: any) => f.name === "get_ui_tree")).toBe(false);
     await waitFor(async () => live.received.some((m) => m.realtimeInput?.video?.mimeType === "image/png"), 5000);
 
+    // The app joins too late: it's turned away, so a step can't run on both paths.
+    const join = await pc.next("talk_join");
+    const late = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    late.send({ type: "hello", app_version: "0.2.0" });
+    await waitFor(async () => late.closed, 3000);
     live.toolCall("m1", "ghost_click", { x: 5, effect: "none" });
     expect(await live.response("m1")).toMatchObject({ ok: true, result: "did ghost_click" });
+    expect(calls.filter((c) => c === "ghost_click")).toHaveLength(1);
+    expect(late.msgs.some((m) => m.type === "action")).toBe(false);
     // pai_email is a send tool: checked, then it waits for a tap on the phone, which can say no.
     live.push({ serverContent: { inputTranscription: { text: "email the #design-team notes" } } });
     live.push({ serverContent: { turnComplete: true } });

@@ -7,6 +7,7 @@
  * The AI and its key can never approve: deciding needs the owner's own user token.
  */
 import { createPrivateKey, createPublicKey, sign, type KeyObject } from "node:crypto";
+import { orgEvent } from "../store/orgEvents.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { bearer, type Ctx } from "../context.js";
@@ -122,6 +123,7 @@ export async function approvalRoutes(app: FastifyInstance, ctx: Ctx) {
       );
       const own = await ctx.db.query<{ device_id: string }>(`select device_id from approvals where id = $1`, [a.id]);
       if (own.rows[0]?.device_id !== d.id) return reply.code(409).send({ error: "conflict" });
+      void orgEvent(ctx, d.account_id, "approval.requested", { actor: a.key_id, device_id: d.id, data: { approval_id: a.id, kind: a.kind, category: a.category ?? null, client: a.client, expires_at: a.expires_at } });
       return { id: a.id, approve_url: `${approveBase}?id=${encodeURIComponent(a.id)}` };
     });
 
@@ -182,6 +184,7 @@ export async function approvalRoutes(app: FastifyInstance, ctx: Ctx) {
       );
       if (!upd.rowCount) return reply.code(409).send({ error: "already_decided" });
       await ctx.hub.sendToDevice(row.device_id, { type: "approval_decided", request_id: row.id });
+      void orgEvent(ctx, row.account_id, "approval.decided", { actor: req.user!.person_id, device_id: row.device_id, data: { approval_id: row.id, kind: row.kind, decision } });
       return { id: row.id, state: decision === "approve" ? "approved" : "denied" };
     });
   });

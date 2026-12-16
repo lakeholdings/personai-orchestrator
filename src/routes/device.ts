@@ -11,6 +11,15 @@ import { notificationsFor } from "../store/notifications.js";
 import { ReplitUnavailable } from "../replit/client.js";
 import { appBlockFor } from "./releases.js";
 import { diag } from "../diag.js";
+import { z } from "zod";
+import { enrollDevice, getOrg } from "../store/orgs.js";
+import { orgEvent } from "../store/orgEvents.js";
+
+const EnrollRequest = LinkStartRequest.extend({
+  enrollment_token: z.string().min(10).max(200),
+  /** A stable id for this PC (a hash of its Windows MachineGuid), so a reinstall reuses the same computer. */
+  machine_id: z.string().trim().min(8).max(128).nullish(),
+});
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -59,6 +68,51 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
     };
   });
 
+  /**
+   * Fleet enrollment (silent install): the PC joins the organization its enrollment token belongs
+   * to, with no one signing in. Answers like a finished link, plus the organization.
+   */
+  app.post("/v1/devices/enroll", async (req, reply) => {
+    const body = EnrollRequest.safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: "bad_request", message: "enrollment_token, device_name, os, os_version and app_version are required" });
+    // Generous: a whole office can enroll from behind one address.
+    const limited = await ctx.limiter.take(`enroll:${req.ip}`, 600);
+    if (limited) return reply.code(429).header("retry-after", limited).send({ error: "rate_limited" });
+    const r = await enrollDevice(ctx.db, {
+      token: body.data.enrollment_token, machine_id: body.data.machine_id ?? null, device_name: body.data.device_name,
+      os: body.data.os, os_version: body.data.os_version, app_version: body.data.app_version,
+    });
+    if (!r.ok) {
+      const msg: Record<typeof r.reason, [number, string]> = {
+        invalid_token: [401, "That enrollment token isn't valid."],
+        revoked: [401, "That enrollment token was revoked."],
+        expired: [401, "That enrollment token has expired. Ask your administrator for a new one."],
+        used_up: [403, "That enrollment token has been used the most times it allows."],
+        computer_limit: [402, "The organization's computer limit is reached."],
+      };
+      const [code, message] = msg[r.reason];
+      return reply.code(code).send({ error: r.reason, message });
+    }
+    const org = await getOrg(ctx.db, r.org_id);
+    if (!r.reused) {
+      void ctx.replit
+        .sendEvents([{ id: `evt_enroll_${r.device_id}`, type: "device_linked", account_id: r.org_id, at: new Date().toISOString(), data: { device_id: r.device_id, device_name: r.device_name, enrolled: true } }])
+        .catch(() => {});
+    }
+    if (!r.reused) void orgEvent(ctx, r.org_id, "device.enrolled", { actor: "enrollment", device_id: r.device_id, data: { device_name: r.device_name, machine_id: body.data.machine_id ?? null } });
+    // Any earlier copy of this PC's connection used the old token: drop it so the new one takes over.
+    if (r.reused) await ctx.hub.sendToDevice(r.device_id, { type: "state_changed" });
+    return {
+      status: "linked",
+      device_id: r.device_id,
+      device_token: r.device_token,
+      device_name: r.device_name,
+      reused: r.reused,
+      account: { id: r.org_id, email: "", display_name: org?.name ?? null },
+      org: { id: r.org_id, name: org?.name ?? "" },
+    };
+  });
+
   app.post("/v1/device/unlink", { preHandler: auth }, async (req) => {
     const d = req.device!;
     await unlinkDevice(ctx.db, d.id);
@@ -81,6 +135,11 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
       app: await appBlockFor(ctx, d.id),
       notifications: await notificationsFor(ctx.db, d.account_id, d.id),
     };
+    const org = await getOrg(ctx.db, d.account_id);
+    if (org) {
+      // Fleet PCs work unattended by default: approvals go to the organization's owners and admins.
+      state.org = { id: org.id, name: org.name, unattended: org.settings.unattended !== false, approvals_to: "account_holder" };
+    }
     return state;
   });
 

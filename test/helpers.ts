@@ -9,6 +9,8 @@ import { Meter } from "../src/metering/meter.js";
 import { MemoryRateLimiter, type RateLimiter } from "../src/metering/rateLimit.js";
 import { NoReplitClient } from "../src/replit/client.js";
 import { buildApp } from "../src/server.js";
+import type { SmsService } from "../src/sms/service.js";
+import type { SmsSender } from "../src/sms/sendblue.js";
 import type { AgentService } from "../src/agent/runner.js";
 import type { TalkService } from "../src/talk/service.js";
 import type { Ctx } from "../src/context.js";
@@ -37,10 +39,11 @@ export interface Harness {
   config: Config;
   agent: AgentService;
   talk: TalkService;
+  sms: SmsService;
   close(): Promise<void>;
 }
 
-export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLimiter; env?: Record<string, string>; instance?: string; agent?: (ctx: Ctx) => AgentService } = {}): Promise<Harness> {
+export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLimiter; env?: Record<string, string>; instance?: string; agent?: (ctx: Ctx) => AgentService; smsSender?: SmsSender } = {}): Promise<Harness> {
   const db = opts.db ?? (await freshDb());
   const config = loadConfig({
     NODE_ENV: "test",
@@ -55,14 +58,14 @@ export async function startHarness(opts: { db?: Db; bus?: Bus; limiter?: RateLim
   const hub = new RelayHub(db, bus, config.INSTANCE_ID, log);
   const meter = new Meter(db, log, 500, 50);
   const replit = new NoReplitClient();
-  const { app, agent, talk } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit }, { agent: opts.agent });
+  const { app, agent, talk, sms } = await buildApp({ config, db, hub, meter, limiter: opts.limiter ?? new MemoryRateLimiter(), replit }, { agent: opts.agent, smsSender: opts.smsSender });
   await hub.start();
   meter.start();
   await app.listen({ port: 0, host: "127.0.0.1" });
   const addr = app.server.address() as { port: number };
   const base = `http://127.0.0.1:${addr.port}`;
   return {
-    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config, agent, talk,
+    app, db, hub, meter, replit, base, wsBase: `ws://127.0.0.1:${addr.port}`, config, agent, talk, sms,
     async close() {
       await app.close();
       await hub.stop();

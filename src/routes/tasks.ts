@@ -8,7 +8,8 @@ import { bearer, type Ctx } from "../context.js";
 import { deviceById } from "../store/devices.js";
 import { checkUserToken } from "../store/userTokens.js";
 import type { AgentService } from "../agent/runner.js";
-import { addEvent, createTask, creditBalance, eventsFor, getTask, listTasks, toWireTask, updateTask } from "../agent/store.js";
+import { startTaskFor } from "../agent/startTask.js";
+import { addEvent, creditBalance, eventsFor, getTask, listTasks, toWireTask, updateTask } from "../agent/store.js";
 
 const NewTask = z.object({
   device_id: z.string().min(1),
@@ -40,20 +41,9 @@ export async function taskRoutes(app: FastifyInstance, ctx: Ctx, agent: AgentSer
       if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
       const d = await deviceById(ctx.db, b.data.device_id);
       if (!d || d.account_id !== req.user!.account_id) return reply.code(404).send({ error: "not_found", message: "No such computer." });
-      await agent.router.prepare();
-      if (!agent.router.ready) {
-        return reply.code(503).send({ error: "agent_not_ready", message: "The assistant has no AI model keys set up yet." });
-      }
-      if ((await creditBalance(ctx.db, req.user!.account_id)) <= 0) {
-        return reply.code(402).send({ error: "out_of_credits", message: "Add credits to run a task." });
-      }
-      const busy = await ctx.db.query(
-        `select 1 from agent_tasks where device_id = $1 and status in ('queued','running','waiting_for_you') limit 1`, [d.id],
-      );
-      if (busy.rows.length) return reply.code(409).send({ error: "busy", message: "That computer is already running a task. Wait for it or cancel it." });
-      if (!(await ctx.hub.isOnline(d.id))) return reply.code(409).send({ error: "offline", message: "That computer is offline." });
-      const task = await createTask(ctx.db, { account_id: req.user!.account_id, device_id: d.id, prompt: b.data.prompt });
-      void agent.start(task);
+      const r = await startTaskFor(ctx, agent, req.user!.account_id, d, b.data.prompt);
+      if (!r.ok) return reply.code(r.status).send({ error: r.error, message: r.message });
+      const task = r.task;
       return reply.code(202).send(toWireTask(task));
     });
 

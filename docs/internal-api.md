@@ -64,17 +64,25 @@ X-PAI-Idempotency-Key: <uuid>          (required on every POST/PUT/DELETE)
 ← `200 { "ok": true, "applied": true }` (`applied: false` when an older event arrives late).
 The orchestrator maps this to `subscription` in `GET /v1/device/state`. Within 60 s it also sends `state_changed` to the account's computers, so an AI is switched on or off right away.
 
-**Pricing this carries (agreed 2026-12-12):** $99/month for the first computer, $50 for the second, $24 for the third, then $10 for each one after that, set up in Stripe as graduated tiers on one per-computer price. The plan includes AI usage at our marked-up price, pooled across the account's computers. When the pool runs out, credits top up automatically by default, and the owner can turn that off. BYOK accounts pay the same per-computer prices and pay their AI provider directly.
+**Pricing (freemium credits, 2026-12-14; figures are proposals until confirmed):** no subscription and no per-computer fee. An account with no entitlements is on the free tier: `status: "active"`, `plan: "free"`, 1 computer, 1 task at a time (server env `FREE_COMPUTERS`, `FREE_CONCURRENT_TASKS`). Any purchase makes it Plus: send `plan: "plus"`, `computers_allowed: 10`, `concurrent_tasks: 3`. Optional fields: `concurrent_tasks` (tasks the hosted agent runs at once across the account; one per computer always) and `auto_refill: { enabled, amount_cents, when_below_credits, monthly_cap_cents }`. The older $99/month plan is superseded.
 
 ### Add usage credits (after a top-up or purchase)
 `POST /accounts/{account_id}/credits`
 ```json
-{ "credit_id": "cr_…", "amount_cents": 2000, "reason": "auto_topup" | "purchase" | "refund" | "goodwill",
+{ "credit_id": "cs_…", "amount_cents": 1000, "reason": "purchase" | "auto_topup" | "refund" | "goodwill" | "welcome" | "monthly",
   "stripe_payment_intent": "pi_…", "at": "…" }
 ```
-← `200 { "ok": true, "balance_cents": 2350 }`. `credit_id` makes it safe to send twice.
+← `200 { "ok": true, "applied": true, "balance_cents": 2350 }`. 1 credit = 1 cent. `credit_id` counts once whatever the reason, so a repeated webhook or verification callback adds nothing (`applied: false`). Use the Checkout session id for a pack, the PaymentIntent id for a refill, `welcome_<account_id>` for the phone-verification bonus and `monthly_<account_id>_<yyyymm>` for the monthly grant. A refund is a negative amount; every other reason is positive.
 
 Auto top-up works like this. When the balance falls below `when_below_cents`, the orchestrator sends a `credits_low` event (§4). Replit charges `amount_cents` to the saved card, then calls this endpoint. If the charge fails, Replit sends nothing. Hosted AI pauses at zero, with a "top up to continue" message, and outside AIs keep working because they don't use our models.
+
+### Phone verification and the welcome bonus
+`POST /accounts/{account_id}/phone/start` `{ "phone": "+15551234567" }` ← `200 { "ok": true, "phone": "+15551234567" }`. We text a 6-digit code (10 minutes, at most 5 codes an hour per account). Test servers without Sendblue also return `test_code`.
+`POST /accounts/{account_id}/phone/verify` `{ "phone": "…", "code": "123456" }` ← `200 { "ok": true, "welcome_granted": true, "balance_cents": 500 }` or `400 bad_code`. The welcome bonus (`WELCOME_CREDITS`, default 500) is granted here, once per phone number across all accounts, so the website must not post a `welcome` credit itself. The verified number can also text the account's PCs (SMS requests).
+
+### Monthly free credits and MCP billing
+Post the monthly grant on the 1st (UTC) as a `monthly` credit with `credit_id` `monthly_<account_id>_<yyyymm>`. Free credits don't roll over: what's left of a month's grant after that month's use is taken back once (ledger kind `expire`) when the next grant arrives or within the hour after the month ends, so free credits are effectively spent first.
+Outside AIs' MCP tool calls are free up to `MCP_FREE_ACTIONS_PER_MONTH` (1,000) per account per month, then cost `MCP_CREDITS_PER_10_ACTIONS` (1) per started group of 10 (ledger kind `mcp_use`). A call that would start an unpaid group is refused with HTTP 402 and JSON-RPC error -32002. The hosted agent and Talk are charged by model use instead.
 
 ### Delete an account
 `DELETE /accounts/{account_id}` ← `202`. This unlinks every computer, revokes every key, deletes BYOK keys and files, and keeps only the usage records the law requires (with no prompts or pictures). It finishes within 30 days.
@@ -114,7 +122,7 @@ The app calls `POST /v1/device/billing/portal` on the orchestrator, which calls:
 { "events": [ { "id": "evt_…", "type": "device_offline", "account_id": "acct_…", "at": "…",
                 "data": { "device_id": "dev_…", "device_name": "Office PC", "offline_since": "…" } } ] }
 ```
-These are types Replit may turn into email or push messages: `device_linked`, `device_offline` (down for over 30 min), `new_ai_client`, `usage_80_percent`, `usage_allowance_used`, `daily_cap_reached`, `byok_key_failed`, `account_flagged` (moderation hold), `credits_low` (data: `balance_cents`, `topup_cents`: charge and then post §2 credits when auto top-up is on). Replit answers `200`, and duplicates (same `id`) are ignored.
+These are types Replit may turn into email or push messages: `device_linked`, `device_offline` (down for over 30 min), `new_ai_client`, `usage_80_percent`, `usage_allowance_used`, `daily_cap_reached`, `byok_key_failed`, `account_flagged` (moderation hold), `credits_low` (data: `balance_cents`, `auto_refill`, `topup_cents`, `when_below_credits`: sent once when the balance drops under `auto_refill.when_below_credits`, default 200; charge and then post §2 credits when auto-refill is on and the monthly cap has room; sent again only after credits are added). Replit answers `200`, and duplicates (same `id`) are ignored.
 
 ### Read an account (repair path)
 `GET {replit}/internal/v1/accounts/{account_id}` ← the same bodies as the two PUTs in §2 combined, which is used when the orchestrator sees an unknown account.
