@@ -4,6 +4,7 @@
  * rate limited and metered here, then relayed to the computer, which checks it again.
  */
 import { chargeMcpAction } from "../billing.js";
+import { refusal, type Moderator } from "../moderation/policy.js";
 import { recent } from "./recent.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { bearer, type Ctx } from "../context.js";
@@ -21,7 +22,7 @@ const SSE_HEARTBEAT_MS = 15_000;
 
 const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 
-export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
+export async function mcpRoutes(app: FastifyInstance, ctx: Ctx, moderator?: Moderator) {
   app.get("/mcp", async (_req, reply) => reply.code(405).header("allow", "POST, DELETE").send("Use POST for MCP requests."));
 
   app.delete("/mcp", async (req, reply) => {
@@ -155,6 +156,18 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
       await ctx.hub.notify(session, rpc);
       recent.add({ key_id: key.key_id, method: String(rpc.method ?? "reply"), status: 202, ms: Date.now() - started, client: session.client_name });
       return reply.code(202).send();
+    }
+
+    // An outside AI starting a task says in words what it will do: that is screened like any
+    // other plain-language request. Its raw clicks and keys are not (docs/moderation.md).
+    const started_ = taskStartText(rpc);
+    if (moderator && started_) {
+      const v = await moderator.check(started_);
+      if (!v.allow) {
+        usage({ tool: "pai_task", outcome: "refused", bytes_in: bytesIn, duration_ms: Date.now() - started }, { reason: `moderation:${v.category}` });
+        recent.add({ key_id: key.key_id, method: "tools/call pai_task (refused)", status: 200, ms: Date.now() - started, client: session.client_name });
+        return reply.send({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: refusal(v) }], isError: true } });
+      }
     }
 
     // MCP billing: free actions first, then credits (outside AIs only; our own agent doesn't come through here).
@@ -340,4 +353,14 @@ async function offlineAnswer(ctx: Ctx, deviceId: string, rpc: Rpc): Promise<unkn
     default:
       return text("person.ai: The computer is offline. Until it's back, only op=list and op=get work (from the last status it sent).", true);
   }
+}
+
+/** The words of an outside AI's pai_task start (title and plan), or null for any other call. */
+export function taskStartText(rpc: Rpc): string | null {
+  if (rpc.method !== "tools/call" || rpc.params?.name !== "pai_task") return null;
+  const a = (rpc.params?.arguments ?? {}) as { op?: unknown; title?: unknown; plan?: unknown };
+  if ((a.op ?? "status") !== "start") return null;
+  const plan = Array.isArray(a.plan) ? a.plan.filter((x) => typeof x === "string").join("; ") : "";
+  const text = [typeof a.title === "string" ? a.title : "", plan].filter(Boolean).join(": ");
+  return text.trim() || null;
 }

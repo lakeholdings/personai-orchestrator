@@ -12,6 +12,7 @@ import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
+import { Moderator } from "../moderation/policy.js";
 import { checkCreditsLow, expireAllMonthly } from "../billing.js";
 import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
@@ -495,13 +496,17 @@ export class TaskRun {
 /** Starts and tracks running tasks on this server copy. */
 export class AgentService {
   private running = new Map<string, AbortController>();
+  /** Screens plain-language requests before they reach a PC (docs/moderation.md). */
+  readonly moderator: Moderator;
 
   constructor(
     private ctx: Ctx,
     readonly router: Router,
     private limits: AgentLimits,
     private makeComputer?: (task: TaskRow) => Computer,
-  ) {}
+  ) {
+    this.moderator = new Moderator(router, ctx.log);
+  }
 
   start(task: TaskRow): Promise<void> {
     const ac = new AbortController();

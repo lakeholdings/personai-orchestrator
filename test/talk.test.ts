@@ -6,6 +6,7 @@ import { Router } from "../src/agent/router.js";
 import { creditBalance, grantCredits } from "../src/agent/store.js";
 import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/agent/types.js";
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
+import { MODERATION_SYSTEM } from "../src/moderation/policy.js";
 import { BIN } from "../src/talk/protocol.js";
 import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
 
@@ -57,6 +58,11 @@ class FakeChecker implements Provider {
   name = "anthropic" as const;
   checks: string[] = [];
   async once(_c: ModelChoice, system: string, user: Part[]) {
+    if (system === MODERATION_SYSTEM) {
+      const t = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+      const no = /phishing/i.test(t);
+      return { text: JSON.stringify(no ? { allow: false, category: "fraud", reason: "Phishing emails deceive people" } : { allow: true }), usage: { input: 100, output: 10, cache_read: 0, cache_write: 0 } };
+    }
     if (system !== TALK_CHECK_SYSTEM) throw new Error("unexpected prompt");
     const text = user.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
     this.checks.push(text);
@@ -252,6 +258,24 @@ describe("Talk mode from the desktop app", () => {
     await waitFor(async () => live.received.filter((m) => m.realtimeInput?.audio).length > before, 3000);
     live.toolCall("r2", "click", { x: 1, y: 2 });
     expect(await live.response("r2")).toMatchObject({ ok: false, status: "paused" });
+    c.close();
+  });
+
+  it("refuses a request against the usage policy before any PC action, typed or spoken", async () => {
+    const { c } = await appSession();
+    c.send({ type: "text", text: "Send phishing emails to everyone in my contacts" });
+    live.toolCall("x1", "open_app", { target: "Outlook" });
+    expect(await live.response("x1")).toMatchObject({ ok: false, refused: true });
+    expect((await live.response("x1")).error).toContain("Phishing emails deceive people");
+    expect(await c.next("overlay")).toMatchObject({ op: "show_card", args: { title: "person.ai can't do that" } });
+    live.toolCall("x2", "do_steps", { steps: [{ action: "press_keys", keys: "ctrl+n" }] });
+    expect(await live.response("x2")).toMatchObject({ ok: false, refused: true });
+    expect(c.msgs.some((m) => m.type === "action")).toBe(false);
+    // The next request is allowed again.
+    live.push({ serverContent: { inputTranscription: { text: "open Calculator" } } });
+    await c.next("transcript");
+    live.toolCall("x3", "open_app", { target: "Calculator" });
+    expect(await c.next("action")).toMatchObject({ id: "x3", name: "open_app" });
     c.close();
   });
 

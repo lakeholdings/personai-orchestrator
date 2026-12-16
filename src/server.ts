@@ -92,12 +92,12 @@ export async function buildApp(
   await app.register(async (a) => internalRoutes(a, full, smsSender));
   await app.register(async (a) => userRoutes(a, full));
   await app.register(async (a) => relayRoutes(a, full));
-  await app.register(async (a) => mcpRoutes(a, full));
   await app.register(async (a) => releaseRoutes(a, full));
   await app.register(async (a) => oauthRoutes(a, full));
   FREE_TIER.computers = full.config.FREE_COMPUTERS;
   FREE_TIER.tasks = full.config.FREE_CONCURRENT_TASKS;
   const agent = (opts.agent ?? agentFromConfig)(full);
+  await app.register(async (a) => mcpRoutes(a, full, agent.moderator));
   agent.startHousekeeping?.();
   app.addHook("onClose", async () => agent.stopHousekeeping?.());
   await app.register(async (a) => taskRoutes(a, full, agent));
