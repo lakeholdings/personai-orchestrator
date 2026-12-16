@@ -271,6 +271,10 @@ export class TalkSession {
   private joinClosed = false;
   private moderator?: Moderator;
   private timings = { run: [] as number[], check: [] as number[] };
+  /** The phone lost its connection; the session waits this long for it to come back. */
+  private phoneAway?: NodeJS.Timeout;
+  /** Tap approvals still waiting, so a phone that reconnects sees them again. */
+  private confirms = new Map<string, Record<string, unknown>>();
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
   private taskId?: string;
@@ -369,8 +373,11 @@ export class TalkSession {
     ws.on("close", () => {
       clearTimeout(helloTimer);
       if (this.state === "ended") return;
-      if (leg === this.voice) void this.end("closed");
-      else if (leg === this.compLeg) {
+      if (leg === this.voice) {
+        // A phone's connection drops (lock screen, Wi-Fi to cellular): wait for it to come back.
+        if (this.state === "live" && this.row.origin === "remote" && leg.role === "voice") this.phoneLost();
+        else void this.end("closed");
+      } else if (leg === this.compLeg) {
         this.compLeg = undefined;
         if (this.state === "live" && this.computer?.kind === "app") void this.end("computer_left", "The computer disconnected.");
       }
@@ -379,6 +386,7 @@ export class TalkSession {
 
   private async onHello(leg: Leg, h: Extract<ClientMsg, { type: "hello" }>) {
     this.log("hello", { role: leg.role, app_version: h.app_version ?? null, actions: h.actions?.length ?? 0 });
+    if (leg.role === "voice" && this.state === "live") return this.phoneBack(leg, h);
     if (leg.role !== "computer") {
       this.spoken = h.spoken_replies ?? false;
       this.manualActivity = h.input === "push_to_talk" || h.input === "push-to-talk";
@@ -531,18 +539,61 @@ export class TalkSession {
     this.startedAt = Date.now();
     const free = this.freeLeft();
     const credits = await creditBalance(this.deps.ctx.db, this.row.account_id);
-    for (const l of this.legs()) {
-      l.send({
-        type: "ready", session_id: this.id, role: l.role, model: this.model, computer: computer.kind,
-        credits: Math.floor(credits * 100) / 100, free_seconds_left: Math.floor(free), spoken_replies: this.spoken,
-        speed: this.speed, frame_ms: speedProfile(this.speed, this.cfg.TALK_COUNTDOWN_S).frameMs, tap_approve: this.tapApprove && l.role === "voice",
-        profile: { instructions: this.hasInstructions, memories: this.memories },
-      });
-    }
+    for (const l of this.legs()) l.send(this.readyFor(l, credits));
     this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model, speed: this.speed, tap_approve: this.tapApprove });
     this.meterTimer = setInterval(() => void this.meter(), 10_000);
     if (computer instanceof McpComputer && computer.screenshotTool) this.shotTimer = setInterval(() => void this.mcpScreenshot(), 3000);
     if (computer instanceof McpComputer) void this.mcpScreenshot();
+  }
+
+  private readyFor(l: Leg, credits: number, resumed = false): Record<string, unknown> {
+    return {
+      type: "ready", session_id: this.id, role: l.role, model: this.model, computer: this.computer?.kind ?? "waiting",
+      credits: Math.floor(credits * 100) / 100, free_seconds_left: Math.floor(this.freeLeft()), spoken_replies: this.spoken,
+      speed: this.speed, frame_ms: speedProfile(this.speed, this.cfg.TALK_COUNTDOWN_S).frameMs, tap_approve: this.tapApprove && l.role === "voice",
+      profile: { instructions: this.hasInstructions, memories: this.memories },
+      ...(resumed ? { resumed: true } : {}),
+    };
+  }
+
+  /** The phone's connection dropped mid-session. */
+  private phoneLost() {
+    this.voice = undefined;
+    this.log("phone_away", {});
+    this.gemini?.sendNote("[The person's phone lost its connection for a moment (locked screen or a network change). Carry on with what they asked; risky steps wait for their tap when it's back. Don't talk to them until then.]", false);
+    clearTimeout(this.phoneAway);
+    this.phoneAway = setTimeout(() => {
+      if (!this.voice && this.state === "live") void this.end("phone_gone", "The phone didn't come back.");
+    }, this.cfg.TALK_RESUME_GRACE_S * 1000);
+  }
+
+  /** The phone came back with a resume ticket: same session, same AI, same pending approvals. */
+  private async phoneBack(leg: Leg, h: Extract<ClientMsg, { type: "hello" }>) {
+    clearTimeout(this.phoneAway);
+    this.phoneAway = undefined;
+    this.micRate = h.mic_rate ?? this.micRate;
+    this.micChannels = h.mic_channels ?? this.micChannels;
+    this.log("phone_back", {});
+    const credits = await creditBalance(this.deps.ctx.db, this.row.account_id).catch(() => 0);
+    leg.send(this.readyFor(leg, credits, true));
+    if (this.rules.length) leg.send({ type: "rules", rules: this.rules });
+    for (const c of this.confirms.values()) leg.send(c);
+    if (this.latestFrame) this.sendView(this.latestFrame.data);
+    this.gemini?.sendNote("[The person's phone is back.]", false);
+  }
+
+  /**
+   * A phone asks to resume: it has a new connection, so any voice socket still open here is stale
+   * (a dropped network often leaves it half-open). Remote sessions only.
+   */
+  releasePhone(): boolean {
+    if (this.state !== "live" || this.row.origin !== "remote") return false;
+    if (this.voice && this.voice !== this.compLeg) {
+      const old = this.voice;
+      this.phoneLost();
+      old.close(4005, "replaced by a new connection");
+    } else if (!this.voice && !this.phoneAway) this.phoneLost();
+    return true;
   }
 
   private onBinary(leg: Leg, buf: Buffer) {
@@ -758,7 +809,8 @@ export class TalkSession {
       this.broadcast({ type: "check", id: c.id, state: v.approve ? "approved" : "blocked", action: describe(c.name, args), reason: v.reason });
       this.log("check", { action: describe(c.name, args), approve: v.approve, reason: v.reason, ms: checkMs });
       if (!v.approve) return { ok: false, blocked: true, reason: v.reason };
-      if (this.tapApprove && this.voice && this.voice !== this.compLeg) {
+      // Tap approval is on for remote phone sessions; while the phone is away the step waits for it.
+      if (this.tapApprove) {
         const w0 = Date.now();
         const ok = await this.askTap(c.id, c.name, args, v.reason);
         this.log("tap", { action: describe(c.name, args), approved: ok, ms: Date.now() - w0 });
@@ -876,11 +928,14 @@ export class TalkSession {
   /** Remote sessions: after the check, a risky step waits for the person's tap on their phone. */
   private askTap(id: string, name: string, args: Record<string, unknown>, reason: string): Promise<boolean> {
     const timeout = TAP_TIMEOUT_S;
-    this.voice?.send({ type: "confirm", id, action: describe(name, args), title: plainAction(name, args), effect: String(args.effect ?? "send"), reason, timeout_s: timeout });
+    const confirm = { type: "confirm", id, action: describe(name, args), title: plainAction(name, args), effect: String(args.effect ?? "send"), reason, timeout_s: timeout };
+    this.confirms.set(id, confirm);
+    this.voice?.send(confirm);
     return new Promise((resolve) => {
       const t = setTimeout(() => done(false), timeout * 1000);
       const done = (ok: boolean) => {
         clearTimeout(t);
+        this.confirms.delete(id);
         if (!this.approvals.delete(id)) return;
         this.voice?.send({ type: "check", id, state: ok ? "approved" : "blocked", action: describe(name, args), reason: ok ? "You approved it." : "Not approved on the phone." });
         resolve(ok);
@@ -1006,6 +1061,7 @@ export class TalkSession {
     if (this.state === "ended") return;
     const wasLive = this.state === "live";
     this.state = "ended";
+    clearTimeout(this.phoneAway);
     this.joinWaiter?.();
     for (const done of this.approvals.values()) done(false);
     clearInterval(this.meterTimer);

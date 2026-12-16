@@ -147,6 +147,7 @@ is told and tells the person.
 | `GEMINI_LIVE_VOICE` | (model default) |
 | `TALK_COUNTDOWN_S` | `3` |
 | `TALK_JOIN_WAIT_MS` | `5000` |
+| `TALK_RESUME_GRACE_S` | `60` (how long a phone session waits for a dropped phone) |
 | `TALK_FREE_MINUTES_PER_MONTH` | `30` |
 | `TALK_CREDITS_PER_MINUTE` | `3` |
 | `TALK_MAX_MINUTES` | `120` |
@@ -198,3 +199,23 @@ briefing, and outside AIs get them appended to the MCP `initialize` instructions
 
 **Replay.** `/replay?talk=<id>` or `/replay?task=<id>` plays back the text log step by step (what was
 said, checked, approved and done). New log kinds: `steps`, `tap`, `point`, `memory`.
+
+**Timings.** `action` events carry `ms` (time on the PC, countdown included), `check` and `tap`
+events carry `ms` (time the check or the tap took). When a session ends it logs `speed`:
+`{computer, speed, steps, step_median_ms, step_p90_ms, checks, check_median_ms}` (plain, non-risky
+steps only). The replay shows them.
+
+**A phone that drops its connection (remote sessions).** Closing the voice socket without `stop`
+(lock screen, Wi-Fi to cellular) no longer ends the session: the AI is told the phone is away, risky
+steps keep waiting for the tap, and the session waits `TALK_RESUME_GRACE_S`, then ends with
+`phone_gone`. The phone gets back in with `POST /v1/talk/sessions/:id/resume` (user token of the
+account) -> `{session_id, ticket, ws_url}`, then `hello` again; the answer is `ready` with
+`resumed: true`, followed by any `confirm` still waiting, the session rules and the latest screen
+frame. A resume request closes any voice socket the server still holds for that session (a dropped
+network often leaves it half-open). 404/409 = the session ended. `/remote` does this by itself for
+about a minute, and sends `stop` when the page is closed or reloaded. New log kinds: `phone_away`,
+`phone_back`.
+
+**Approvals and notifications on the phone.** `/remote` also lists every approval waiting on any of
+the account's computers (`GET /v1/approvals`, decided with `POST /v1/approvals/:id/decide`), and can
+turn on phone notifications for them and for hosted tasks: see docs/push.md.

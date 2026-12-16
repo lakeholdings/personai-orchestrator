@@ -256,7 +256,7 @@ a.hist { display:block; padding:10px 0; border-bottom:1px solid var(--line); col
 </div>
 <script>
 ${AUTH_JS}
-const s = { ws: null, rec: null, play: null, playAt: 0, stream: null, node: null, live: false, holding: false, hands: false, starting: false, speaking: false, pending: [], aiLine: null, aiText: "", view: null, confirm: null, speed: "normal", devs: [] };
+const s = { ws: null, rec: null, play: null, playAt: 0, stream: null, node: null, live: false, holding: false, hands: false, starting: false, speaking: false, pending: [], sessionId: null, over: false, resuming: false, wake: null, aiLine: null, aiText: "", view: null, confirm: null, speed: "normal", devs: [] };
 function line(cls, html) {
   const d = document.createElement("div"); d.className = "m " + cls; d.innerHTML = html;
   $("log").appendChild(d); $("log").scrollTop = 1e9; return d;
@@ -345,24 +345,57 @@ async function start(withMic) {
     try { r = await api("POST", "/v1/talk/sessions", { device_id: dev }); } catch (e) { stopAll(); note("Sign in again.", true); return false; }
     if (r.status !== 201) { stopAll(); note((r.data && r.data.message) || "Couldn't start (" + r.status + ").", true); return false; }
     $("st").textContent = "Connecting...";
-    const ws = new WebSocket(r.data.ws_url.replace(/^wss?:\/\/[^/]+/, location.origin.replace(/^http/, "ws")));
-    ws.binaryType = "arraybuffer"; s.ws = ws;
+    s.sessionId = r.data.session_id; s.over = false;
     s.hands = $("handsfree").checked;
-    ws.onopen = async () => {
-      ws.send(JSON.stringify({ type: "hello", spoken_replies: $("spoken").checked, input: s.hands ? "open_mic" : "push_to_talk", speed: s.speed, view: true, tap_approve: true,
-        mic_rate: s.rec.sampleRate, mic_channels: 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language }));
-      await attachMic().catch(() => note("The microphone couldn't start. You can type.", true));
-    };
-    ws.onmessage = (e) => {
-      if (typeof e.data !== "string") { const u = new Uint8Array(e.data); if (u[0] === 0x11) playPcm(u); else if (u[0] === 0x12) showFrame(u); return; }
-      onMsg(JSON.parse(e.data));
-    };
-    ws.onclose = () => stopAll();
+    connectWs(r.data.ws_url);
     return true;
   } finally {
     s.starting = false;
   }
 }
+function connectWs(url) {
+  const ws = new WebSocket(url.replace(/^wss?:\/\/[^/]+/, location.origin.replace(/^http/, "ws")));
+  ws.binaryType = "arraybuffer"; s.ws = ws;
+  ws.onopen = async () => {
+    ws.send(JSON.stringify({ type: "hello", spoken_replies: $("spoken").checked, input: s.hands ? "open_mic" : "push_to_talk", speed: s.speed, view: true, tap_approve: true,
+      mic_rate: s.rec ? s.rec.sampleRate : 48000, mic_channels: 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language }));
+    await attachMic().catch(() => note("The microphone couldn't start. You can type.", true));
+  };
+  ws.onmessage = (e) => {
+    if (s.ws !== ws) return;
+    if (typeof e.data !== "string") { const u = new Uint8Array(e.data); if (u[0] === 0x11) playPcm(u); else if (u[0] === 0x12) showFrame(u); return; }
+    onMsg(JSON.parse(e.data));
+  };
+  ws.onclose = () => {
+    if (s.ws !== ws) return;
+    s.ws = null;
+    // A dropped connection (lock screen, Wi-Fi to cellular) mid-session: get back in.
+    if (s.live && !s.over && s.sessionId) resume(); else stopAll();
+  };
+}
+async function resume() {
+  if (s.resuming) return;
+  s.resuming = true; s.holding = false; $("talk").classList.remove("live");
+  $("st").textContent = "Reconnecting...";
+  const until = Date.now() + 55000;
+  try {
+    while (Date.now() < until && s.live && !s.over) {
+      let r = null;
+      try { r = await api("POST", "/v1/talk/sessions/" + encodeURIComponent(s.sessionId) + "/resume"); } catch (e) { if (e.signin) break; }
+      if (r && r.status === 200) { connectWs(r.data.ws_url); return; }
+      if (r && (r.status === 404 || r.status === 409)) break;
+      await new Promise((ok) => { s.wake = ok; setTimeout(ok, 2500); });
+    }
+    note("The connection didn't come back. Press Talk to start again.", true);
+    stopAll();
+  } finally {
+    s.resuming = false; s.wake = null;
+  }
+}
+// Leaving the page (closed, reloaded, navigated away) ends the session; a locked screen doesn't.
+addEventListener("pagehide", (e) => { if (!e.persisted && s.ws && s.ws.readyState === 1) { s.over = true; s.ws.send(JSON.stringify({ type: "stop" })); } });
+// Back on the page (unlocked, app switched back): retry at once.
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && s.wake) s.wake(); });
 // Typed messages wait for the session to be ready instead of getting lost.
 function sendText(t) {
   line("you", esc(t));
@@ -372,6 +405,7 @@ function sendText(t) {
 function onMsg(m) {
   if (m.type === "ready") {
     const open = s.hands && !!s.stream;
+    if (m.resumed) note("Reconnected.");
     s.live = true; $("stop").hidden = false; $("talk").textContent = open ? "Listening..." : "Hold to talk";
     $("talk").classList.toggle("live", open);
     $("st").textContent = "Live" + (m.computer === "mcp" ? " (remote tools, slower)" : "");
@@ -400,7 +434,7 @@ function onMsg(m) {
   else if (m.type === "paused") $("st").textContent = m.paused ? "Paused: someone is using the computer" : "Live";
   else if (m.type === "usage") $("usage").textContent = Math.round(m.free_seconds_left / 60) + " free min left";
   else if (m.type === "error") note(m.message, true);
-  else if (m.type === "ended") note(m.message || "Session ended.", !["stopped_by_person", "closed", "ended_by_ai"].includes(m.reason));
+  else if (m.type === "ended") { s.over = true; note(m.message || "Session ended.", !["stopped_by_person", "closed", "ended_by_ai"].includes(m.reason)); }
 }
 function verb(a) { const n = String(a || "").split(" ")[0]; return /email|send|chat|press/.test(n) ? "send" : /delete/.test(n) ? "delete" : "act"; }
 function openSheet(m) {
@@ -422,11 +456,16 @@ function stopAll() {
   try { s.stream && s.stream.getTracks().forEach((t) => t.stop()); } catch {}
   try { s.rec && s.rec.close(); } catch {}
   try { s.play && s.play.close(); } catch {}
-  s.ws = s.rec = s.play = s.stream = s.node = null; s.live = false; s.holding = false; s.speaking = false; s.pending = [];
+  const ws = s.ws; s.ws = null; if (ws && ws.readyState <= 1) { try { ws.close(); } catch {} }
+  s.rec = s.play = s.stream = s.node = null; s.live = false; s.holding = false; s.speaking = false; s.pending = []; s.sessionId = null;
   $("stop").hidden = true; $("talk").classList.remove("live"); $("talk").textContent = $("handsfree").checked ? "Start talking" : "Hold to talk";
   $("st").textContent = "Not connected"; closeSheet();
 }
-$("stop").onclick = () => { if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "stop" })); else stopAll(); };
+$("stop").onclick = () => {
+  s.over = true;
+  if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "stop" }));
+  else { if (s.sessionId) api("POST", "/v1/talk/sessions/" + encodeURIComponent(s.sessionId) + "/stop").catch(() => {}); stopAll(); }
+};
 const talk = $("talk");
 talk.onpointerdown = async (e) => {
   e.preventDefault();
@@ -640,6 +679,8 @@ function kindOf(e) {
   if (k === "check") { const ok = e.approve ?? e.approved; return [ok ? "chk" : "bad", (ok ? (e.kind === "final" ? "Final check, done" : "Checked, OK") : "Blocked") + secs(e.ms), (e.reason || "") + (e.action ? "\n" + e.action + (e.target ? " → " + e.target : "") : "")]; }
   if (k === "tap") return [e.approved ? "chk" : "bad", e.approved ? "You approved" : "Not approved", e.action];
   if (k === "point") return ["say", "You pointed", "at " + e.x + ", " + e.y];
+  if (k === "phone_away") return ["", "Phone disconnected", "The session waited for it"];
+  if (k === "phone_back") return ["", "Phone back", ""];
   if (k === "memory") return ["chk", e.op === "saved" ? "Remembered" : "Forgot", e.text];
   if (k === "rule") return ["chk", "Session rule", "when " + e.when + ", " + e.then];
   if (k === "hand_off") return ["act", "Handed off", e.goal];

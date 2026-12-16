@@ -114,6 +114,16 @@ export async function talkRoutes(app: FastifyInstance, ctx: Ctx, talk: TalkServi
       return { session: wire(t), events: await talkEvents(ctx.db, t.id, Number(req.query.after ?? 0) || 0) };
     });
 
+    /** A phone whose connection dropped gets back into its live session (TALK_RESUME_GRACE_S). */
+    r.post<{ Params: { id: string } }>("/v1/talk/sessions/:id/resume", async (req, reply) => {
+      const w = whoOf(req);
+      const s = talk.get(req.params.id);
+      if (w.device_id || !s || s.row.account_id !== w.account_id) return reply.code(404).send({ error: "not_found", message: "That session ended. Start again." });
+      const ticket = talk.resume(s);
+      if (!ticket) return reply.code(409).send({ error: "ended", message: "That session ended. Start again." });
+      return { session_id: s.id, ticket, ws_url: `${talk.wsUrl}?ticket=${ticket}` };
+    });
+
     r.post<{ Params: { id: string } }>("/v1/talk/sessions/:id/stop", async (req, reply) => {
       const w = whoOf(req);
       const t = await getTalk(ctx.db, req.params.id);

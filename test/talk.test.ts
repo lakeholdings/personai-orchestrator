@@ -93,7 +93,7 @@ beforeAll(async () => {
   checker = new FakeChecker();
   h = await startHarness({
     env: {
-      GEMINI_API_KEY: "gem-test", GEMINI_LIVE_URL: live.url, TALK_JOIN_WAIT_MS: "400", TALK_COUNTDOWN_S: "1",
+      GEMINI_API_KEY: "gem-test", GEMINI_LIVE_URL: live.url, TALK_JOIN_WAIT_MS: "400", TALK_COUNTDOWN_S: "1", TALK_RESUME_GRACE_S: "2",
       TALK_FREE_MINUTES_PER_MONTH: "0.05", TALK_CREDITS_PER_MINUTE: "6",
     },
     agent: (ctx) => new AgentService(ctx, new Router({ anthropic: checker }), { maxSteps: 5, maxCreditsPerTask: 50, markup: 2, askTimeoutS: 5, maxRequestBytes: 3_200_000 }),
@@ -467,6 +467,62 @@ describe("Talk: speed, accuracy and memory", () => {
     await waitFor(async () => live.received.some((m) => JSON.stringify(m).includes("tapped the screen at x=400")), 3000);
     voice.send({ type: "view", on: false });
     voice.close();
+    await pc.close();
+  });
+});
+
+describe("Talk from a phone whose connection drops", () => {
+  it("keeps the session for the phone to come back, with its waiting approval", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const calls: string[] = [];
+    pc.answer = (_s, msg) => {
+      if (msg.method === "initialize") return { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "person.ai" } } };
+      if (msg.method === "tools/list") return { jsonrpc: "2.0", id: msg.id, result: { tools: ["ghost_screenshot", "pai_email"].map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
+      if (msg.method === "tools/call") {
+        calls.push(msg.params.name);
+        if (msg.params.name === "ghost_screenshot") return { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] } };
+        return { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "sent" }] } };
+      }
+      return null;
+    };
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    const phone = await new TalkClient().open(r.body.ws_url);
+    phone.send({ type: "hello" });
+    expect(await phone.next("ready")).toMatchObject({ computer: "mcp" });
+    live.push({ serverContent: { inputTranscription: { text: "email the #design-team notes" } } });
+    live.push({ serverContent: { turnComplete: true } });
+
+    // The phone drops (no Stop). The session lives on; the AI is told; a send waits for the tap.
+    phone.ws.terminate();
+    await waitFor(async () => live.received.some((m) => JSON.stringify(m).includes("phone lost its connection")), 3000);
+    live.toolCall("ph1", "pai_email", { op: "send" });
+    await new Promise((res) => setTimeout(res, 300));
+    expect(calls).not.toContain("pai_email");
+
+    // Only the account's owner can resume, with a fresh one-time ticket.
+    const other = await seedAccount(h, "acct_other_talk", 1);
+    expect((await json(h, "POST", `/v1/talk/sessions/${r.body.session_id}/resume`, {}, other)).status).toBe(404);
+    const res = await json(h, "POST", `/v1/talk/sessions/${r.body.session_id}/resume`, {}, user);
+    expect(res.status).toBe(200);
+    const back = await new TalkClient().open(res.body.ws_url);
+    back.send({ type: "hello" });
+    expect(await back.next("ready")).toMatchObject({ resumed: true, session_id: r.body.session_id, tap_approve: true });
+    const cf = await back.next("confirm");
+    expect(cf.id).toBe("ph1");
+    back.send({ type: "approve_action", id: "ph1" });
+    expect(await live.response("ph1")).toMatchObject({ ok: true });
+    expect(calls).toContain("pai_email");
+    // The screen comes back too.
+    await waitFor(async () => back.audio.some((b) => b[0] === BIN.SCREEN_VIEW), 4000);
+
+    // A resume request means the old socket is stale even if the server still holds it.
+    const res2 = await json(h, "POST", `/v1/talk/sessions/${r.body.session_id}/resume`, {}, user);
+    expect(res2.status).toBe(200);
+    await waitFor(async () => back.closed, 3000);
+
+    // Nobody comes back: the session ends after the grace period.
+    await waitFor(async () => (await json(h, "GET", `/v1/talk/sessions/${r.body.session_id}`, undefined, user)).body.session.end_reason === "phone_gone", 5000);
+    expect((await json(h, "POST", `/v1/talk/sessions/${r.body.session_id}/resume`, {}, user)).status).toBe(404);
     await pc.close();
   });
 });

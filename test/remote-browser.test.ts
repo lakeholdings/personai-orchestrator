@@ -175,6 +175,49 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
     await ctx.close();
   });
 
+  it("reconnects when the phone's connection drops, with a waiting approval", async () => {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const page = await ctx.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (e: Error) => errors.push(e.message));
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("denied", "NotAllowedError"));
+    });
+    await page.goto(`${h.base}/remote`);
+    await page.fill("#spw", PASSWORD);
+    await page.click("#sf button");
+    await page.waitForSelector("#dev option", { state: "attached" });
+    await page.fill("#text", "email the #design-team notes");
+    await page.click("#send");
+    await expect.poll(() => page.textContent("#st"), { timeout: 8000 }).toMatch(/Live/);
+
+    // The network drops; getting back in takes a moment, and meanwhile the AI wants to send.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    await page.route("**/v1/talk/sessions/*/resume", async (route: any) => {
+      await held;
+      await route.continue();
+    });
+    await page.evaluate("s.ws.close()");
+    await expect.poll(() => page.textContent("#st")).toBe("Reconnecting...");
+    live.toolCall("rs1", "pai_email", { op: "send" });
+    await new Promise((r) => setTimeout(r, 500));
+    expect(calls.filter((c) => c.name === "pai_email").length).toBe(1); // only the earlier test's send
+    release();
+    await expect.poll(() => page.textContent("#log"), { timeout: 8000 }).toContain("Reconnected.");
+    await expect.poll(() => page.textContent("#st")).toMatch(/Live/);
+    // The waiting send shows up again on the phone; Approve runs it.
+    await page.waitForSelector("#sheet.open", { timeout: 8000 });
+    await page.click("#approve");
+    expect(await live.response("rs1")).toMatchObject({ ok: true });
+    expect(calls.filter((c) => c.name === "pai_email").length).toBe(2);
+
+    await page.click("#stop");
+    await expect.poll(() => page.textContent("#st")).toBe("Not connected");
+    expect(errors).toEqual([]);
+    await ctx.close();
+  });
+
   it("holds to talk: the microphone's sound reaches the AI only while held", async () => {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, permissions: ["microphone"] });
     const page = await ctx.newPage();
@@ -268,7 +311,7 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
     await page.click("#addmem");
     await expect.poll(() => page.textContent("#mems")).toContain("My manager is Leah");
     // Earlier sessions are listed with a replay link, newest first (the typed one is the oldest).
-    await expect.poll(() => page.locator("#hist a.hist").count()).toBe(2);
+    await expect.poll(() => page.locator("#hist a.hist").count()).toBe(3);
     const href = await page.locator("#hist a.hist").last().getAttribute("href");
     expect(href).toMatch(/^\/replay\?talk=tlk_/);
 

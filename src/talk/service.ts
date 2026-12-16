@@ -58,6 +58,12 @@ export class TalkService {
     return t;
   }
 
+  /** A new voice ticket for a phone that lost its connection to a live session, or null. */
+  resume(session: TalkSession): string | null {
+    if (!session.releasePhone()) return null;
+    return this.issue(session.id, "voice");
+  }
+
   /** Uses up a ticket. */
   redeem(ticket: string): { session: TalkSession; role: LegRole } | null {
     const t = this.tickets.get(ticket);
