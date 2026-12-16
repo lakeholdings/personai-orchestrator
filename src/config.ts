@@ -92,6 +92,14 @@ const Env = z.object({
   FREE_CONCURRENT_TASKS: z.coerce.number().int().min(1).default(1),
   /** credits_low goes to the website when the balance drops under this many credits (auto-refill default). */
   CREDITS_LOW_BELOW: z.coerce.number().min(0).default(200),
+  // ---- SMS requests via Sendblue (docs/sms.md). Off unless the key, secret and number are set.
+  SENDBLUE_API_KEY_ID: z.string().optional(),
+  SENDBLUE_API_SECRET_KEY: z.string().optional(),
+  /** Our Sendblue line, E.164 (+15551234567): people text this number. */
+  SENDBLUE_FROM_NUMBER: z.string().optional(),
+  /** The secret set on the Sendblue receive webhook; Sendblue sends it back in a header. */
+  SENDBLUE_WEBHOOK_SECRET: z.string().min(16).optional(),
+  SENDBLUE_API_URL: z.string().url().default("https://api.sendblue.com"),
   /** Credits the test account starts with (test servers only). */
   TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),
 });
