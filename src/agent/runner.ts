@@ -9,6 +9,7 @@
  * - If a model provider fails, the role moves to the next provider in the router's list.
  */
 import type { Ctx } from "../context.js";
+import { routingStatsFor, taskType, type TaskType } from "./learning.js";
 import { orgEvent } from "../store/orgEvents.js";
 import { notifyAccount } from "../push/notify.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
@@ -117,6 +118,9 @@ export class TaskRun {
   private approvedUntilStep = -1;
   private plan: Plan = {};
   private difficulty: "easy" | "hard" = "hard";
+  /** Kind of task (from the classifier) and the model that acted first, for adaptive routing. */
+  private taskType: TaskType = "other";
+  private actorModel: string | null = null;
   /** Failed steps in a row, and whether a checker said no, since the last success. */
   private failedInRow = 0;
   private checkerRejected = false;
@@ -199,7 +203,7 @@ export class TaskRun {
       await this.event("classified", { difficulty: "hard", reason: "no cheap models available" });
       return "hard";
     }
-    let v: { difficulty?: string; reason?: string } | null = null;
+    let v: { difficulty?: string; type?: string; reason?: string } | null = null;
     try {
       v = parseJson(await this.once("classifier", CLASSIFIER_SYSTEM, [{ type: "text", text: `Task: ${this.task.prompt}` }], 300));
     } catch (e) {
@@ -207,7 +211,9 @@ export class TaskRun {
       if (e instanceof StopTask && /credits/.test(e.message)) throw e;
     }
     const d = v?.difficulty === "easy" ? "easy" : "hard";
-    await this.event("classified", { difficulty: d, reason: String(v?.reason ?? "couldn't rate it, so treated as hard").slice(0, 120) });
+    this.taskType = taskType(v?.type);
+    await this.ctx.db.query("update agent_tasks set task_type = $2, difficulty = $3 where id = $1", [this.task.id, this.taskType, d]).catch(() => {});
+    await this.event("classified", { difficulty: d, type: this.taskType, reason: String(v?.reason ?? "couldn't rate it, so treated as hard").slice(0, 120) });
     return d;
   }
 
@@ -315,6 +321,12 @@ export class TaskRun {
     const system = `${ACTOR_SYSTEM}\n\nHow this computer works (its briefing):\n${this.computer.instructions || "(none)"}`;
     let tier: "easy" | "hard" = this.difficulty;
     let choices = this.router.choices(tier === "easy" ? "actor_easy" : "actor");
+    // Adaptive routing: a model with a better record on this kind of task goes first.
+    const learned = await routingStatsFor(this.ctx.db, this.ctx.config).order(tier === "easy" ? "actor_easy" : "actor", this.taskType, choices).catch(() => null);
+    if (learned?.learned) {
+      choices = learned.choices;
+      await this.event("routed", { model: learned.learned.model, why: learned.learned.why });
+    }
     let ci = 0;
     const freshRetries = new Map<number, boolean>();
     let session: ActorSession | null = null;
@@ -347,6 +359,7 @@ export class TaskRun {
           choices = this.router.choices("actor");
           ci = 0;
           c = choices[0];
+          await this.ctx.db.query("update agent_tasks set escalated = true where id = $1", [this.task.id]).catch(() => {});
           await this.event("escalated", { reason: "the cheaper models failed" });
         }
         if (!c) throw new StopTask("failed", "No AI model could continue the task.");
@@ -357,6 +370,10 @@ export class TaskRun {
           const t = Date.now();
           turn = await session.next(pending);
           await this.charge(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.usage, Date.now() - t);
+          if (!this.actorModel) {
+            this.actorModel = c.choice.model;
+            await this.ctx.db.query("update agent_tasks set actor_model = $2 where id = $1", [this.task.id, c.choice.model]).catch(() => {});
+          }
           await this.noteServed(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.served);
           if (turn.refused) {
             await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
@@ -415,6 +432,7 @@ export class TaskRun {
         choices = this.router.choices("actor");
         ci = 0;
         session = null;
+        await this.ctx.db.query("update agent_tasks set escalated = true where id = $1", [this.task.id]).catch(() => {});
         const latest = imagesOf(results.flatMap((r) => r.parts));
         firstScreen = latest.length ? latest.slice(-1) : await this.screenshot();
         notes.push(`(handed over because ${why}; last result: ${textOf(results.flatMap((r) => r.parts)).slice(0, 200)})`);

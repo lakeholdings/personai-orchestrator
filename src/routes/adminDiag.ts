@@ -13,6 +13,7 @@ import { safeEqualHex, sha256Hex } from "../util/crypto.js";
 import type { AgentService } from "../agent/runner.js";
 import { CheapInferenceProvider } from "../agent/providers/cheapInference.js";
 import { eventsFor, toWireTask, type TaskRow } from "../agent/store.js";
+import { routingStatsFor } from "../agent/learning.js";
 
 const startedAt = new Date();
 
@@ -20,6 +21,19 @@ export async function adminDiagRoutes(app: FastifyInstance, ctx: Ctx, agent?: Ag
   const token = ctx.config.ADMIN_DIAG_TOKEN;
   if (!token) return;
   const want = sha256Hex(token);
+
+  /** Adaptive routing: per kind of task, the configured first actor model vs the learned one, with the evidence. */
+  app.get("/admin/routing", async (req, reply) => {
+    const limited = await ctx.limiter.take(`admindiag:${req.ip}`, 60);
+    if (limited) return reply.code(429).send({ error: "rate_limited" });
+    const given = bearer(req.headers.authorization);
+    if (!given || !safeEqualHex(sha256Hex(given), want)) return reply.code(401).send({ error: "unauthorized" });
+    const configured = {
+      actor_easy: (agent?.router.choices("actor_easy") ?? []).map((c) => c.choice.model),
+      actor: (agent?.router.choices("actor") ?? []).map((c) => c.choice.model),
+    };
+    return await routingStatsFor(ctx.db, ctx.config).report(configured);
+  });
 
   app.get<{ Querystring: { tasks?: string; calls?: string; usage?: string; hours?: string } }>("/admin/diagnostics", async (req, reply) => {
     const limited = await ctx.limiter.take(`admindiag:${req.ip}`, 60);

@@ -48,4 +48,6 @@ export const CLASSIFIER_SYSTEM = `You sort tasks that an assistant will do on a 
 "easy": one app or website, a few clear steps, an obvious target (open an app, look something up, type a short note in a named place, change one setting).
 "hard": several apps or sites, many steps, forms or tables to fill, a target that could be confused with another, anything involving money, accounts, admin rights or deleting things, or wording that is vague.
 
-When unsure, answer "hard". Answer with JSON only: {"difficulty": "easy"|"hard", "reason": "<a few words>"}`;
+Also name the kind of task, one of: browser (web pages), email, chat (messaging apps), documents (Word, PDFs, notes), spreadsheet, files (folders, copying, saving), settings (Windows or app settings), install (installing or updating software), other.
+
+When unsure, answer "hard". Answer with JSON only: {"difficulty": "easy"|"hard", "type": "<kind>", "reason": "<a few words>"}`;
