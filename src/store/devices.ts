@@ -200,7 +200,12 @@ export async function renameDevice(db: Db, deviceId: string, name: string): Prom
 }
 
 export async function recordStatus(db: Db, deviceId: string, status: Record<string, unknown>): Promise<void> {
-  await db.query("update devices set last_status = $2, last_seen_at = now() where id = $1", [deviceId, status]);
+  // The app reports its version in every status, so an automatic update shows up here.
+  const v = typeof status.app_version === "string" && status.app_version ? status.app_version.slice(0, 40) : null;
+  await db.query(
+    "update devices set last_status = $2, last_seen_at = now(), app_version = coalesce($3, app_version) where id = $1",
+    [deviceId, status, v],
+  );
 }
 
 export async function recordJobs(db: Db, deviceId: string, jobs: unknown[]): Promise<void> {
