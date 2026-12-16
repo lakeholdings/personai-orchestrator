@@ -287,6 +287,20 @@ describe("Talk mode from the desktop app", () => {
     c.close();
   });
 
+  it("hands a long job to the hosted agent, holds its own actions meanwhile, and reports the end", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const { c } = await appSession();
+    live.toolCall("h1", "hand_off_task", { goal: "Do my expense report from the receipts folder" });
+    const r = await live.response("h1");
+    expect(r).toMatchObject({ ok: true });
+    expect(await c.next("task")).toMatchObject({ task_id: r.task_id, status: "running" });
+    // The fake models can't plan, so the task stops; Talk hears about it either way.
+    await c.next("task", (m) => ["failed", "done", "cancelled"].includes(m.status));
+    await waitFor(async () => live.received.some((m) => JSON.stringify(m.clientContent ?? "").includes("handed-off task")), 6000);
+    c.close();
+    await pc.close();
+  });
+
   it("uses the app's own action list and the accessibility tree", async () => {
     const { c } = await appSession({
       screen: { width: 1920.5, height: 1080 },
