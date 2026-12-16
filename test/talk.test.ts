@@ -8,7 +8,7 @@ import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
 import { MODERATION_SYSTEM } from "../src/moderation/policy.js";
 import { BIN } from "../src/talk/protocol.js";
-import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
+import { liveSchema, sendsOnEnter, speedSummary, stepArgs, toMono16k } from "../src/talk/session.js";
 
 /** The careful checker: approves only when the screenshot text and request agree on #design-team. */
 class FakeChecker implements Provider {
@@ -468,6 +468,15 @@ describe("Talk: speed, accuracy and memory", () => {
     voice.send({ type: "view", on: false });
     voice.close();
     await pc.close();
+  });
+});
+
+describe("Talk speed numbers", () => {
+  it("sums up plain steps and careful checks apart", () => {
+    expect(speedSummary({ run: [], check: [] }, "app", "normal")).toBeNull();
+    expect(speedSummary({ run: [400, 100, 300, 200, 900], check: [2500] }, "mcp", "fast")).toEqual({
+      computer: "mcp", speed: "fast", steps: 5, step_median_ms: 300, step_p90_ms: 900, checks: 1, check_median_ms: 2500,
+    });
   });
 });
 

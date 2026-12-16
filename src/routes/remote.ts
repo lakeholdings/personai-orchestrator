@@ -484,9 +484,9 @@ function kindOf(e) {
   if (k === "you") return ["say", e.typed ? "You typed" : "You said", e.text];
   if (k === "ai") return ["say", "AI said", e.text];
   if (k === "card") return ["say", "AI showed", (e.title ? e.title + ": " : "") + (e.body || "")];
-  if (k === "action") return [e.ok ? "act" : "bad", e.ok ? "Did" : "Didn't finish (" + (e.status || "failed") + ")", e.summary || e.name];
+  if (k === "action") return [e.ok ? "act" : "bad", (e.ok ? "Did" : "Didn't finish (" + (e.status || "failed") + ")") + secs(e.ms), e.summary || e.name];
   if (k === "steps") return ["act", "Batch", e.done + " of " + e.count + " steps in " + (e.ms / 1000).toFixed(1) + " s"];
-  if (k === "check") { const ok = e.approve ?? e.approved; return [ok ? "chk" : "bad", ok ? (e.kind === "final" ? "Final check, done" : "Checked, OK") : "Blocked", (e.reason || "") + (e.action ? "\n" + e.action + (e.target ? " → " + e.target : "") : "")]; }
+  if (k === "check") { const ok = e.approve ?? e.approved; return [ok ? "chk" : "bad", (ok ? (e.kind === "final" ? "Final check, done" : "Checked, OK") : "Blocked") + secs(e.ms), (e.reason || "") + (e.action ? "\n" + e.action + (e.target ? " → " + e.target : "") : "")]; }
   if (k === "tap") return [e.approved ? "chk" : "bad", e.approved ? "You approved" : "Not approved", e.action];
   if (k === "point") return ["say", "You pointed", "at " + e.x + ", " + e.y];
   if (k === "memory") return ["chk", e.op === "saved" ? "Remembered" : "Forgot", e.text];
@@ -495,6 +495,7 @@ function kindOf(e) {
   if (k === "task_finished") return ["act", "Task " + e.status, ""];
   if (k === "started") return ["", "Started", (e.origin === "remote" ? "from a phone or browser" : "on the computer") + (e.speed ? ", " + e.speed : "")];
   if (k === "ended") return ["", "Ended", e.message || e.reason];
+  if (k === "speed") return ["", "Speed", (e.steps ? e.steps + " plain steps, usually " + (e.step_median_ms / 1000).toFixed(1) + " s each" : "") + (e.checks ? (e.steps ? "; " : "") + e.checks + " careful check" + (e.checks > 1 ? "s" : "") + ", usually " + (e.check_median_ms / 1000).toFixed(1) + " s" : "")];
   // tasks
   if (k === "plan") return ["say", "Plan", e.title + " (" + e.steps + " steps)"];
   if (k === "step") return [e.outcome === "ok" ? "act" : e.outcome === "held_for_check" ? "chk" : "bad", e.outcome === "ok" ? "Did" : e.outcome === "held_for_check" ? "Held for a check" : "Failed", (e.tool || "") + (e.note ? ": " + e.note : "")];
@@ -502,6 +503,7 @@ function kindOf(e) {
   if (k === "finished") return [e.status === "done" ? "chk" : "bad", "Finished", e.status];
   return null;
 }
+function secs(ms) { return typeof ms === "number" ? " · " + (ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s") : ""; }
 function render() {
   const only = $("acts").checked;
   const t0 = evs.length ? new Date(evs[0].at).getTime() : 0;

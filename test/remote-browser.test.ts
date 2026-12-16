@@ -242,6 +242,9 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
     const steps = await page.textContent("#events");
     expect(steps).toMatch(/Notes went to #design-team/);
     expect(steps).toMatch(/Not approved|didn't approve/i);
+    // Each check and step shows how long it took, and the session's speed is summed up.
+    expect(steps).toMatch(/Checked, OK · \d+ (ms|s)/);
+    expect(steps).toMatch(/Speed2 careful checks, usually \d/);
     await ctx.close();
   });
 });
