@@ -33,7 +33,9 @@ A new session for a computer ends any session it already had.
 `{"type":"talk_join","session_id","ticket","ws_url","origin":"remote"}`. The app opens
 `ws_url?ticket=<ticket>` as the **computer** side. If it doesn't join within `TALK_JOIN_WAIT_MS`
 (default 5 s), the server drives the PC through its MCP tools instead, with a screenshot after each
-step and every 3 s. That path is slower, but it works with today's app.
+step and every 3 s. That path is slower, but it works with today's app. An app whose socket is
+already open but whose `hello` hasn't come yet (it sends it once its engine is up) gets up to
+`TALK_JOIN_HELLO_WAIT_MS` more (default 10 s); if that socket closes, the MCP path starts at once.
 
 Other endpoints:
 - `GET /v1/talk` returns availability, the model, the countdown length and the allowance.
@@ -147,6 +149,7 @@ is told and tells the person.
 | `GEMINI_LIVE_VOICE` | (model default) |
 | `TALK_COUNTDOWN_S` | `3` |
 | `TALK_JOIN_WAIT_MS` | `5000` |
+| `TALK_JOIN_HELLO_WAIT_MS` | `10000` (extra wait for an app that connected but is still starting) |
 | `TALK_RESUME_GRACE_S` | `60` (how long a phone session waits for a dropped phone) |
 | `TALK_FREE_MINUTES_PER_MONTH` | `30` |
 | `TALK_CREDITS_PER_MINUTE` | `3` |

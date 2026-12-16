@@ -361,6 +361,24 @@ describe("Talk mode from a phone or browser", () => {
     await pc.close();
   });
 
+  it("waits for an app that has connected but is still starting, instead of falling back to MCP", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    expect(r.status).toBe(201);
+    const join = await pc.next("talk_join");
+    const computer = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    const voice = await new TalkClient().open(r.body.ws_url);
+    voice.send({ type: "hello" });
+    // Past TALK_JOIN_WAIT_MS (400 ms here): the app's engine is still starting.
+    await new Promise((res) => setTimeout(res, 900));
+    computer.send({ type: "hello", app_version: "0.2.0" });
+    expect(await voice.next("ready")).toMatchObject({ role: "voice", computer: "app" });
+    expect(await computer.next("ready")).toMatchObject({ role: "computer" });
+    voice.send({ type: "stop" });
+    await waitFor(async () => computer.closed, 3000);
+    await pc.close();
+  });
+
   it("drives the PC through MCP when its app doesn't join", async () => {
     const calls: string[] = [];
     const pc = await new FakePc(h.wsBase, deviceToken).connect();

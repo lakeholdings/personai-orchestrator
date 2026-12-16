@@ -379,6 +379,8 @@ export class TalkSession {
         else void this.end("closed");
       } else if (leg === this.compLeg) {
         this.compLeg = undefined;
+        // Waiting for this app's hello: stop waiting, the MCP path takes over.
+        if (!this.computer) this.joinWaiter?.();
         if (this.state === "live" && this.computer?.kind === "app") void this.end("computer_left", "The computer disconnected.");
       }
     });
@@ -422,13 +424,22 @@ export class TalkSession {
 
   private async waitForComputer(): Promise<void> {
     if (this.computer) return;
-    await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, this.cfg.TALK_JOIN_WAIT_MS);
-      this.joinWaiter = () => {
-        clearTimeout(t);
-        resolve();
-      };
-    });
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        this.joinWaiter = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      });
+    await wait(this.cfg.TALK_JOIN_WAIT_MS);
+    // The app has connected but is still starting (its hello comes once its engine is up): give
+    // it longer instead of falling back to the slower MCP path. If its socket closes, or says no
+    // hello within 15 s and is closed for it, the wait ends there.
+    if (!this.computer && this.compLeg) {
+      this.log("join_slow", { waited_ms: this.cfg.TALK_JOIN_WAIT_MS });
+      await wait(this.cfg.TALK_JOIN_HELLO_WAIT_MS);
+    }
     this.joinWaiter = undefined;
     if (this.computer) return;
     this.joinClosed = true;

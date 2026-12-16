@@ -92,6 +92,8 @@ const Env = z.object({
   TALK_COUNTDOWN_S: z.coerce.number().int().min(0).max(10).default(3),
   /** How long a remote session waits for the PC's app to join before driving it through MCP. */
   TALK_JOIN_WAIT_MS: z.coerce.number().int().min(0).default(5000),
+  /** Extra wait when the PC's app has connected but not said hello yet (it's still starting up). */
+  TALK_JOIN_HELLO_WAIT_MS: z.coerce.number().int().min(0).default(10000),
   /** Seconds a phone session waits for a phone whose connection dropped to come back. */
   TALK_RESUME_GRACE_S: z.coerce.number().int().min(0).max(600).default(60),
   /** Gemini Live price per million tokens, for measuring cost per minute (not confirmed). */
