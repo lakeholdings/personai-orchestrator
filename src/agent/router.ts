@@ -5,6 +5,20 @@
  */
 import { CheapInferenceProvider } from "./providers/cheapInference.js";
 import type { ModelChoice, Provider, ProviderName, Role, Usage } from "./types.js";
+import { AnthropicProvider } from "./providers/anthropic.js";
+import { OpenAICompatProvider } from "./providers/openaiCompat.js";
+import type { UsableKey } from "../store/byok.js";
+
+/**
+ * A provider on an organization's own key (BYOK). Direct to the provider only, never through a
+ * reseller; OpenAI is told not to store the conversation, and Anthropic's own fallbacks are off so
+ * every call stays on the model the organization chose.
+ */
+export function byokProvider(k: UsableKey): Provider {
+  if (k.provider === "anthropic") return new AnthropicProvider(k.key, undefined, { serverFallbacks: false });
+  if (k.provider === "openai") return new OpenAICompatProvider("openai", k.key, undefined, { extraBody: { store: false } });
+  return new OpenAICompatProvider("gemini", k.key);
+}
 
 const CI = "cheapinference" as const;
 
@@ -109,6 +123,9 @@ export class Router {
     readonly routes: Record<Role, ModelChoice[]> = DEFAULT_ROUTES,
     readonly prices: Record<string, Price> = DEFAULT_PRICES,
   ) {}
+
+  /** Builds the provider for an organization's own key (tests swap in a fake). */
+  byokProvider: (k: UsableKey) => Provider = byokProvider;
 
   /** The choices for a role whose provider is set up (and lists the model, if it says), best first. */
   choices(role: Role): { choice: ModelChoice; provider: Provider }[] {

@@ -603,4 +603,25 @@ create table push_subscriptions (
 create index push_subscriptions_account on push_subscriptions(account_id);
 `,
   },
+  {
+    id: "018_org_provider_keys",
+    sql: `
+-- Bring your own AI keys (enterprise, 50+ computers): an organization's own provider keys, used
+-- for the single-step actor calls only. Keys are sealed with AES-256-GCM; only the last 4 show.
+create table org_provider_keys (
+  account_id text not null references accounts(id) on delete cascade,
+  provider text not null check (provider in ('anthropic','openai','gemini')),
+  key_sealed text not null,
+  key_hint text not null,
+  model text not null,
+  status text not null default 'active' check (status in ('active','unverified','rejected')),
+  last_error text,
+  last_used_at timestamptz,
+  created_by text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (account_id, provider)
+);
+`,
+  },
 ];

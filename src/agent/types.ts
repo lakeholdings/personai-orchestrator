@@ -15,6 +15,8 @@ export interface ModelChoice {
   provider: ProviderName;
   model: string;
   effort?: Effort;
+  /** The organization's own provider key (BYOK): the customer pays the provider, not credits. */
+  byok?: boolean;
 }
 
 /** Tokens a model call used, by kind, for pricing. */

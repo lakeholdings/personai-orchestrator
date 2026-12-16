@@ -357,12 +357,45 @@ async function showSettings() {
     '<p class="note">Redirect address to register with your provider: <code>' + esc(q.data.redirect_uri) + '</code><br>Sign-in link for your team: <code>' + esc(q.data.sign_in_url) + "</code></p>" +
     (own ? '<div class="bar"><button class="primary" id="ssave">Save</button>' + (q.data.configured ? '<button class="danger" id="soff">Turn off</button>' : "") + "</div>" : '<p class="note">Only an owner can change these.</p>');
   $("body").appendChild(box);
+  await aiKeysBox();
   if (!own) return;
   $("ssave").onclick = async () => {
     const r = await call("PUT", O("/sso"), { issuer: $("si").value.trim(), client_id: $("sc").value.trim(), client_secret: $("ss").value || undefined, email_domains: $("sd").value.split(",").map((x) => x.trim()).filter(Boolean), required: $("sr").checked });
     toast(r.status === 200 ? "Saved" : r.data.message || "Couldn't save.");
   };
   if ($("soff")) $("soff").onclick = async () => { await call("DELETE", O("/sso")); toast("Single sign-on is off"); showSettings(); };
+}
+
+// Bring your own AI keys: organizations licensed for 50+ computers (owners and admins).
+async function aiKeysBox() {
+  const box = document.createElement("div");
+  box.className = "stat"; box.style.marginTop = "12px";
+  $("body").appendChild(box);
+  const r = await call("GET", O("/ai-keys"));
+  const head = '<b style="font-size:17px">Your own AI keys</b>';
+  if (r.status === 403) { box.innerHTML = head + "<span>Only owners and admins can see these.</span>"; return; }
+  const d = r.data;
+  if (!d.eligible) { box.innerHTML = head + "<span>" + esc(d.reason || "Not available for this organization.") + "</span>"; return; }
+  const keys = d.keys || [];
+  const label = { anthropic: "Anthropic", openai: "OpenAI", gemini: "Google Gemini" };
+  const state = (k) => k.status === "rejected" ? '<span style="color:#c0392b">Not working: ' + esc(k.last_error || "the provider refused it") + "</span>" : k.status === "unverified" ? "Saved, not checked yet" : "Working";
+  box.innerHTML = head + "<span>The AI that clicks and types on your PCs runs on your own provider account, so those calls bill to you and use no credits. Planning and safety checks stay on person.ai. If your key stops working, person.ai's models take over so tasks keep running.</span>" +
+    (keys.length ? '<table style="margin-top:10px"><thead><tr><th>Provider</th><th>Key</th><th>Model</th><th>Status</th><th>Last used</th><th></th></tr></thead><tbody>' + keys.map((k) =>
+      "<tr><td>" + esc(label[k.provider] || k.provider) + "</td><td><code>" + esc(k.key_hint) + "</code></td><td>" + esc(k.model) + "</td><td>" + state(k) + "</td><td>" + (k.last_used_at ? esc(new Date(k.last_used_at).toLocaleString()) : "never") + '</td><td><button class="danger" data-kd="' + esc(k.provider) + '">Remove</button></td></tr>').join("") + "</tbody></table>" : "") +
+    '<div class="bar" style="margin-top:10px"><select id="kp">' + (d.providers || []).map((p) => '<option value="' + esc(p.provider) + '" data-m="' + esc(p.default_model) + '">' + esc(label[p.provider] || p.provider) + "</option>").join("") + "</select>" +
+    '<input id="kk" type="password" placeholder="API key" style="min-width:260px" autocomplete="off"><input id="km" placeholder="Model (optional)" style="min-width:260px"><button class="primary" id="kadd">Save key</button></div>' +
+    '<p class="note">Use a key from the provider itself (Anthropic, OpenAI or Google), not a reseller. Keys are encrypted, never shown again and never written to logs. Turn off prompt logging in your provider account if it is on.</p>' + (d.configured ? "" : '<p class="note">This server isn\'t set up to store keys yet.</p>');
+  const sync = () => { const o = $("kp").selectedOptions[0]; $("km").placeholder = "Model (default " + (o ? o.dataset.m : "") + ")"; };
+  $("kp").onchange = sync; sync();
+  $("kadd").onclick = async () => {
+    const body = { key: $("kk").value.trim() };
+    if ($("km").value.trim()) body.model = $("km").value.trim();
+    const r = await call("PUT", O("/ai-keys/" + $("kp").value), body);
+    $("kk").value = "";
+    toast(r.status === 200 ? (r.data.note || "Key saved") : r.data.message || "Couldn't save the key.");
+    if (r.status === 200) showSettings();
+  };
+  box.querySelectorAll("[data-kd]").forEach((b) => (b.onclick = async () => { await call("DELETE", O("/ai-keys/" + b.dataset.kd)); toast("Key removed"); showSettings(); }));
 }
 
 // ---------------------------------------------------------------- dialog

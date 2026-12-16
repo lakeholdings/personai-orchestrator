@@ -107,6 +107,13 @@ const Env = z.object({
   ORG_DEFAULT_COMPUTERS: z.coerce.number().int().min(0).optional(),
   /** Longest an enrollment token may live. */
   ENROLL_TOKEN_MAX_DAYS: z.coerce.number().int().positive().default(90),
+  // ---- Bring your own AI keys (enterprise, docs/byok.md)
+  /** Computers an organization must be licensed for before it may use its own AI provider keys. */
+  BYOK_MIN_COMPUTERS: z.coerce.number().int().min(1).default(50),
+  /** 32 bytes (base64 or hex) that encrypt stored provider keys. Without it, production refuses new keys; test servers derive one. */
+  BYOK_ENCRYPTION_KEY: z.string().min(32).optional(),
+  /** Check a key with the provider before saving it (tests turn this off). */
+  BYOK_VERIFY: z.enum(["0", "1"]).default("1").transform((v) => v === "1"),
   /** Freemium defaults for an account the website hasn't sent entitlements for yet (the free tier). */
   FREE_COMPUTERS: z.coerce.number().int().min(0).default(1),
   FREE_CONCURRENT_TASKS: z.coerce.number().int().min(1).default(1),

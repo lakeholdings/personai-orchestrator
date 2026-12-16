@@ -27,6 +27,7 @@ import { ssoFor } from "./sso.js";
 import { ORG_EVENT_TYPES, checkWebhookUrl, orgEvent, testWebhook } from "../store/orgEvents.js";
 import { randomString } from "../util/crypto.js";
 import { auditRows, auditCsv } from "../store/audit.js";
+import { BYOK_DEFAULT_MODELS, BYOK_PROVIDERS, byokEligibility, byokSecret, listKeys, removeKey, saveKey, verifyProviderKey, type ByokProvider } from "../store/byok.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -71,6 +72,10 @@ const BulkRevoke = z.object({
   /** Only keys with this name (e.g. the name a bulk issue used). Empty = every key of the devices. */
   name: z.string().trim().max(100).optional(),
 }).refine((b) => b.device_ids.length || b.key_ids.length, { message: "device_ids or key_ids is required" });
+const ProviderKey = z.object({
+  key: z.string().trim().min(20).max(500).regex(/^[\x21-\x7e]+$/, "That doesn't look like an API key."),
+  model: z.string().trim().regex(/^[a-z0-9][a-z0-9._:-]{1,79}$/i, "That model name isn't valid.").optional(),
+});
 const BulkDevices = z.object({ device_ids: z.array(z.string().min(1).max(100)).min(1).max(MAX_BULK) });
 
 export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
@@ -382,6 +387,46 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
           return reply.header("content-type", "text/csv; charset=utf-8").header("content-disposition", `attachment; filename="${name}"`).send(auditCsv(rows));
         }
         return { org_id: req.org!.id, from: from.toISOString(), to: to.toISOString(), count: rows.length, rows };
+      });
+
+      // ---- bring your own AI keys (enterprise, docs/byok.md)
+      o.get<{ Params: { org: string } }>("/v1/orgs/:org/ai-keys", { preHandler: admin }, async (req) => ({
+        ...(await byokEligibility(ctx.db, ctx.config, req.org!.id)),
+        configured: byokSecret(ctx.config) !== null,
+        providers: BYOK_PROVIDERS.map((p) => ({ provider: p, default_model: BYOK_DEFAULT_MODELS[p] })),
+        keys: await listKeys(ctx.db, req.org!.id),
+        used_for: "actor",
+      }));
+
+      o.put<{ Params: { org: string; provider: string } }>("/v1/orgs/:org/ai-keys/:provider", { preHandler: admin }, async (req, reply) => {
+        const provider = req.params.provider as ByokProvider;
+        if (!BYOK_PROVIDERS.includes(provider)) return reply.code(404).send({ error: "not_found", message: `Providers: ${BYOK_PROVIDERS.join(", ")}.` });
+        const el = await byokEligibility(ctx.db, ctx.config, req.org!.id);
+        if (!el.eligible) return reply.code(403).send({ error: "not_eligible", message: el.reason });
+        const secret = byokSecret(ctx.config);
+        if (!secret) return reply.code(503).send({ error: "not_configured", message: "This server can't store AI keys yet (BYOK_ENCRYPTION_KEY isn't set)." });
+        const b = ProviderKey.safeParse(req.body);
+        if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
+        let status: "active" | "unverified" = "unverified";
+        let note: string | undefined;
+        if (ctx.config.BYOK_VERIFY) {
+          const v = await verifyProviderKey(provider, b.data.key);
+          if (v.result === "bad") return reply.code(400).send({ error: "key_rejected", message: `The provider didn't accept this key (${v.detail}).` });
+          if (v.result === "ok") status = "active";
+          else note = `Saved, but the key couldn't be checked yet (${v.detail}). It is checked again on first use.`;
+        }
+        const model = b.data.model ?? BYOK_DEFAULT_MODELS[provider];
+        await saveKey(ctx.db, secret, { account_id: req.org!.id, provider, key: b.data.key, model, status, by: req.user!.person_id });
+        await orgEvent(ctx, req.org!.id, "ai_key.set", { actor: req.user!.person_id, data: { provider, model, status } });
+        const key = (await listKeys(ctx.db, req.org!.id)).find((k) => k.provider === provider);
+        return { key, ...(note ? { note } : {}) };
+      });
+
+      o.delete<{ Params: { org: string; provider: string } }>("/v1/orgs/:org/ai-keys/:provider", { preHandler: admin }, async (req, reply) => {
+        const provider = req.params.provider as ByokProvider;
+        if (!BYOK_PROVIDERS.includes(provider) || !(await removeKey(ctx.db, req.org!.id, provider))) return reply.code(404).send({ error: "not_found" });
+        await orgEvent(ctx, req.org!.id, "ai_key.removed", { actor: req.user!.person_id, data: { provider } });
+        return { ok: true };
       });
 
       // ---- webhooks

@@ -11,6 +11,7 @@
 import type { Ctx } from "../context.js";
 import { routingStatsFor, taskType, type TaskType } from "./learning.js";
 import { orgEvent } from "../store/orgEvents.js";
+import { markKey, scrub, usableKeys } from "../store/byok.js";
 import { notifyAccount } from "../push/notify.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
@@ -155,6 +156,11 @@ export class TaskRun {
 
   /** Prices a model call, charges it, and stops the task when money runs out. */
   private async charge(role: Role, choice: ModelChoice, usage: Usage, ms?: number) {
+    if (choice.byok) {
+      // The organization's own key: its provider bills it, so no credits for the model call.
+      await this.event("model", { role, model: choice.model, byok: true, credits: 0, tokens_in: usage.input + usage.cache_read + usage.cache_write, tokens_out: usage.output, ...(ms !== undefined ? { ms } : {}) });
+      return;
+    }
     const usd = this.router.cost(choice, usage);
     const credits = Math.round(usd * this.limits.markup * 100 * 10_000) / 10_000;
     this.spent += credits;
@@ -315,6 +321,12 @@ export class TaskRun {
     }
   }
 
+  /** The organization's own provider keys as actor choices (enterprise BYOK), best first. */
+  private async byokChoices(): Promise<{ choice: ModelChoice; provider: Provider; key: string }[]> {
+    const keys = await usableKeys(this.ctx, this.task.account_id).catch(() => []);
+    return keys.map((k) => ({ choice: { provider: k.provider, model: k.model, effort: "low" as const, byok: true }, provider: this.router.byokProvider(k), key: k.key }));
+  }
+
   /** The actor loop. Returns the actor's summary once the checker agrees it's done. */
   private async act(firstScreen: Part[]): Promise<string> {
     const tools = [...this.computer.tools.filter((t) => !HIDDEN_TOOLS.has(t.name)), ...VIRTUAL_TOOLS];
@@ -327,7 +339,16 @@ export class TaskRun {
       choices = learned.choices;
       await this.event("routed", { model: learned.learned.model, why: learned.learned.why });
     }
+    // Enterprise BYOK: the organization's own keys act first, on every tier; ours stay behind them.
+    const own = await this.byokChoices();
+    if (own.length) {
+      choices = [...own, ...choices];
+      await this.event("byok", { providers: own.map((c) => c.choice.provider) });
+    }
+    const keyFor = new Map<string, string>(own.map((c) => [c.choice.provider, c.key]));
     let ci = 0;
+    const failedOwn = new Set<string>();
+    const usedOwn = new Set<string>();
     const freshRetries = new Map<number, boolean>();
     let session: ActorSession | null = null;
     let notes: string[] = [];
@@ -356,7 +377,7 @@ export class TaskRun {
         if (!c && tier === "easy") {
           // No cheap model could go on: hand the task to the stronger ones.
           tier = "hard";
-          choices = this.router.choices("actor");
+          choices = [...own.filter((o) => !failedOwn.has(o.choice.provider)), ...this.router.choices("actor")];
           ci = 0;
           c = choices[0];
           await this.ctx.db.query("update agent_tasks set escalated = true where id = $1", [this.task.id]).catch(() => {});
@@ -375,6 +396,10 @@ export class TaskRun {
             await this.ctx.db.query("update agent_tasks set actor_model = $2 where id = $1", [this.task.id, c.choice.model]).catch(() => {});
           }
           await this.noteServed(tier === "easy" ? "actor_easy" : "actor", c.choice, turn.served);
+          if (c.choice.byok && !usedOwn.has(c.choice.provider)) {
+            usedOwn.add(c.choice.provider);
+            await markKey(this.ctx.db, this.task.account_id, c.choice.provider, { ok: true }).catch(() => {});
+          }
           if (turn.refused) {
             await this.event("model_error", { role: "actor", model: c.choice.model, error: "declined" });
             turn = null;
@@ -383,7 +408,17 @@ export class TaskRun {
         } catch (e) {
           if (e instanceof StopTask) throw e;
           this.checkAlive();
-          await this.event("model_error", { role: "actor", model: c.choice.model, error: errText(e) });
+          const ownKey = c.choice.byok ? keyFor.get(c.choice.provider) : undefined;
+          const error = ownKey ? scrub(errText(e), ownKey) : errText(e);
+          await this.event("model_error", { role: "actor", model: c.choice.model, error, ...(c.choice.byok ? { byok: true } : {}) });
+          if (c.choice.byok) {
+            // The organization's key failed: say why (without the key) and carry on with ours.
+            const status = (e as { status?: number }).status;
+            const rejected = status === 401 || status === 403;
+            failedOwn.add(c.choice.provider);
+            await markKey(this.ctx.db, this.task.account_id, c.choice.provider, { ok: false, error, rejected }).catch(() => {});
+            void orgEvent(this.ctx, this.task.account_id, "ai_key.failed", { data: { provider: c.choice.provider, task_id: this.task.id, status: status ?? null, rejected } });
+          }
           // A conversation the provider mangled (trimmed or collapsed history) gets one fresh start
           // on the same model; a second failure moves to the next model.
           const status = (e as { status?: number }).status;
@@ -429,7 +464,7 @@ export class TaskRun {
       if (tier === "easy" && (this.failedInRow >= 2 || this.checkerRejected)) {
         const why = this.checkerRejected ? "a checker turned down its step" : "two steps in a row failed";
         tier = "hard";
-        choices = this.router.choices("actor");
+        choices = [...own.filter((o) => !failedOwn.has(o.choice.provider)), ...this.router.choices("actor")];
         ci = 0;
         session = null;
         await this.ctx.db.query("update agent_tasks set escalated = true where id = $1", [this.task.id]).catch(() => {});

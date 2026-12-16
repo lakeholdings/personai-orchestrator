@@ -22,6 +22,7 @@ export const ORG_EVENT_TYPES = [
   "enrollment_token.created", "enrollment_token.revoked",
   "approval.requested", "approval.decided",
   "task.finished",
+  "ai_key.set", "ai_key.removed", "ai_key.failed",
   "webhook.test",
 ] as const;
 export type OrgEventType = (typeof ORG_EVENT_TYPES)[number];
