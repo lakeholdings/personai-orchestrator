@@ -154,3 +154,47 @@ is told and tells the person.
 
 Sessions live in the memory of the server copy that created them. Running several copies needs
 sticky routing for `/v1/talk/ws` (staging and the Render test server each run one copy).
+
+
+## Speed, accuracy, phone remote and memory (2026-12-16)
+
+**Speed setting.** The voice side's `hello` may carry `speed`: `careful`, `normal` (default) or
+`fast`. It changes how often screen frames are taken (`ready.frame_ms`: 1000, 700 or 350 ms; the app
+should also send a frame right after each action), the countdown before a risky step (careful
+`TALK_COUNTDOWN_S`+2, fast at most 2 s, never 0 unless the countdown is off), and how the model works
+(careful says each step first; fast batches and talks less). Price is the same for every speed.
+
+**`do_steps`.** A server tool that runs up to 10 computer actions in a row
+(`{steps:[{action, element|x|y|text|keys|target|direction|amount|button|double|effect|caption, wait_ms, args_json}]}`).
+Each step goes out as a normal `action` with id `<call id>.<n>`, risky steps inside are checked and
+counted down as usual, and it stops at the first step that doesn't finish.
+
+**Enter sends.** `press_keys` with Enter or Ctrl+Enter (not Shift+Enter) while the focused window
+(from `ui_tree.window`, or the step's `window`/`target`) is a chat or mail app is treated as a send:
+checked first, then counted down. More target words count as risky (Buy now, Place order, Confirm
+payment, Empty trash, Discard, Delete forever, Wire).
+
+**Phone or browser (`origin: "remote"`).**
+- Screen view: the PC's frames go down to the voice side as binary `0x12` (JPEG, or PNG on the MCP
+  path), at most about twice a second. `hello.view:false` or `{"type":"view","on":false}` turns it off.
+- Tap to approve (default on, `hello.tap_approve:false` to use the countdown instead): after the check
+  approves a risky step, the voice side gets
+  `{"type":"confirm","id","action","title","effect","reason","timeout_s":90}` and the step waits for
+  `{"type":"approve_action","id"}` or `{"type":"cancel_action","id"}`. No answer in 90 s = not done.
+  The app on the PC still shows its own countdown after the tap, for anyone sitting there.
+- Tap to point: `{"type":"point","x","y"}` in pixels of the last `0x12` frame. The model is told where
+  the person pointed, and the PC's overlay draws a circle there.
+- `/remote` on this server is a ready-made phone page (installable) that does all of this. The website
+  opens it as `/remote#token=<user token>`; on the test server it uses the console's sign-in.
+
+**Standing instructions and memory** (per computer). `GET /v1/devices/:id/profile`,
+`PUT /v1/devices/:id/instructions {instructions}`, `POST /v1/devices/:id/memories {text}`,
+`DELETE /v1/devices/:id/memories/:mid`, `DELETE /v1/devices/:id/memories` (reset). A user token
+reaches any of the account's computers; a device token reaches only its own (`:id` may be `me`).
+Talk puts them in the live model's instructions and adds the tools `remember {fact}` and
+`forget {about}`; `ready.profile` says what was loaded, and `{"type":"memory","op","text","count"}`
+goes out when something is saved or forgotten. The hosted agent gets them with the computer's
+briefing, and outside AIs get them appended to the MCP `initialize` instructions.
+
+**Replay.** `/replay?talk=<id>` or `/replay?task=<id>` plays back the text log step by step (what was
+said, checked, approved and done). New log kinds: `steps`, `tap`, `point`, `memory`.

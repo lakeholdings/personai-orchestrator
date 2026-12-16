@@ -227,3 +227,42 @@ describe("MCP gateway", () => {
     }
   });
 });
+
+describe("Standing instructions and memory", () => {
+  it("the person and the app edit them; outside AIs get them in initialize", async () => {
+    const devs = await json(h, "GET", "/v1/devices", undefined, user);
+    const id = devs.body.devices[0].id;
+    expect((await json(h, "GET", `/v1/devices/${id}/profile`, undefined, user)).body).toMatchObject({ instructions: "", memories: [] });
+    expect((await json(h, "PUT", `/v1/devices/${id}/instructions`, { instructions: "Use Outlook, not Gmail." }, user)).status).toBe(200);
+    // The app reads and writes its own as "me".
+    const m = await json(h, "POST", "/v1/devices/me/memories", { text: "My manager is Dana." }, deviceToken);
+    expect(m.status).toBe(201);
+    expect((await json(h, "POST", "/v1/devices/me/memories", { text: "my manager is dana." }, deviceToken)).body.memory.id).toBe(m.body.memory.id);
+    const p = await json(h, "GET", "/v1/devices/me/profile", undefined, deviceToken);
+    expect(p.body).toMatchObject({ instructions: "Use Outlook, not Gmail.", memories: [{ text: "My manager is Dana.", source: "person" }] });
+    // Someone else can't.
+    const other = await seedAccount(h, "acct_mcp_other", 1);
+    expect((await json(h, "GET", `/v1/devices/${id}/profile`, undefined, other)).status).toBe(404);
+    expect((await json(h, "GET", `/v1/devices/${id}/profile`)).status).toBe(404);
+
+    pc.answer = (_s, msg) => (msg.method === "initialize" ? { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", instructions: "briefing" } } : null);
+    const r = await mcp(h, key, init);
+    expect(r.body.result.instructions).toMatch(/^briefing\n\nStanding instructions[^]*Use Outlook, not Gmail\.[^]*- My manager is Dana\./);
+
+    expect((await json(h, "DELETE", `/v1/devices/${id}/memories/${m.body.memory.id}`, undefined, user)).status).toBe(200);
+    await json(h, "POST", `/v1/devices/${id}/memories`, { text: "Prefers dark mode" }, user);
+    expect((await json(h, "DELETE", `/v1/devices/${id}/memories`, undefined, user)).body).toMatchObject({ ok: true, deleted: 1 });
+    expect((await json(h, "GET", `/v1/devices/${id}/profile`, undefined, user)).body.memories).toEqual([]);
+    await json(h, "PUT", `/v1/devices/${id}/instructions`, { instructions: "" }, user);
+  });
+});
+
+describe("Phone remote and replay pages", () => {
+  it("serve the pages, manifest and icon", async () => {
+    for (const [path, type] of [["/remote", "text/html"], ["/replay", "text/html"], ["/remote/manifest.webmanifest", "application/manifest+json"], ["/remote/icon.svg", "image/svg+xml"]]) {
+      const r = await fetch(`${h.base}${path}`);
+      expect(r.status).toBe(200);
+      expect(r.headers.get("content-type")).toContain(type);
+    }
+  });
+});

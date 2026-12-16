@@ -8,6 +8,7 @@ import type { SessionInfo } from "../relay/bus.js";
 import { createKey } from "../store/keys.js";
 import { newId } from "../util/crypto.js";
 import type { Part, ToolDef } from "./types.js";
+import { getProfile, profileText } from "../store/profiles.js";
 
 export const AGENT_KEY_NAME = "person.ai assistant";
 export const AGENT_CLIENT = "person.ai assistant";
@@ -55,6 +56,8 @@ export class Computer {
       if (!("error" in init)) {
         const r = init as { result?: { instructions?: string } };
         this.instructions = r.result?.instructions ?? "";
+        const standing = profileText(await getProfile(this.ctx.db, this.deviceId).catch(() => ({ instructions: "", memories: [], updated_at: null })));
+        if (standing) this.instructions = `${this.instructions}\n\n${standing}`.trim();
         await this.ctx.hub.notify(this.session, { jsonrpc: "2.0", method: "notifications/initialized" });
         const list = (await this.rpc("tools/list", {}, 30_000)) as { result?: { tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[] } };
         this.tools = (list.result?.tools ?? []).map((t) => ({

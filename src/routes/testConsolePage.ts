@@ -86,6 +86,7 @@ export const TEST_CONSOLE_HTML = String.raw`<!DOCTYPE html>
 
   <section>
     <h2>Talk to your PC <small id="talkstate"></small></h2>
+    <p class="hint"><b>On your phone:</b> open <a href="/remote">/remote</a> on this server (sign in with the same password). It shows the PC's screen live, has hold-to-talk, tap to point, and Approve/Stop for sends.</p>
     <p class="hint">Talk mode from this browser: speak, and the AI watches the PC's screen and acts on it live. Sends, posts, payments and deletes are checked first and counted down; press Stop on the countdown to cancel. Audio and screen images are never stored.</p>
     <div class="row">
       <select id="talkdev"></select>

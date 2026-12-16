@@ -356,4 +356,26 @@ create table talk_events (
 create index talk_events_session on talk_events(session_id, id);
 `,
   },
+  {
+    id: "009_device_profile",
+    sql: `
+-- Standing instructions and memory per computer ("use Outlook, not Gmail"). The person sees,
+-- edits and resets them; every AI path (Talk, the hosted agent, outside AIs over MCP) reads them.
+create table device_profiles (
+  device_id text primary key references devices(id) on delete cascade,
+  account_id text not null references accounts(id) on delete cascade,
+  instructions text not null default '',
+  updated_at timestamptz not null default now()
+);
+create table device_memories (
+  id text primary key,
+  device_id text not null references devices(id) on delete cascade,
+  account_id text not null references accounts(id) on delete cascade,
+  text text not null,
+  source text not null,               -- talk | agent | person
+  created_at timestamptz not null default now()
+);
+create index device_memories_device on device_memories(device_id, created_at);
+`,
+  },
 ];

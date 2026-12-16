@@ -2,6 +2,8 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
 import websocket from "@fastify/websocket";
 import { TalkService } from "./talk/service.js";
 import { talkRoutes } from "./routes/talk.js";
+import { profileRoutes } from "./routes/profile.js";
+import { remoteRoutes } from "./routes/remote.js";
 import type { Computer } from "./agent/computer.js";
 import cors from "@fastify/cors";
 import { CONTRACT_VERSION } from "./contracts.js";
@@ -93,6 +95,8 @@ export async function buildApp(
   await app.register(async (a) => approvalRoutes(a, full));
   const talk = new TalkService(full, agent.router, agent, opts.talkComputer);
   await app.register(async (a) => talkRoutes(a, full, talk));
+  await app.register(async (a) => profileRoutes(a, full));
+  await app.register(async (a) => remoteRoutes(a, full));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;

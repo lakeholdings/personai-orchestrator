@@ -12,7 +12,8 @@ import { createTask, creditBalance, getTask } from "../agent/store.js";
 import type { Part } from "../agent/types.js";
 import { randomString } from "../util/crypto.js";
 import { findLiveModel, GeminiLive, type LiveFunction } from "./gemini.js";
-import { ActionDecl, BIN, ClientMsg, DEFAULT_ACTIONS, type ServerMsg } from "./protocol.js";
+import { ActionDecl, BIN, ClientMsg, DEFAULT_ACTIONS, speedProfile, type ServerMsg, type Speed } from "./protocol.js";
+import { addMemory, forgetMemory, getProfile, profileText } from "../store/profiles.js";
 import { liveSystem, TALK_CHECK_SYSTEM } from "./prompts.js";
 import {
   chargeTalkModel, endTalk, recordTalkUsage, rms, setTalkComputer, speechSecondsThisMonth, talkEvent, type TalkRow,
@@ -96,7 +97,10 @@ class AppComputer implements ComputerSide {
 }
 
 const RISKY_NAME = /(send|email|post|pay|delete|publish|submit|purchase|checkout)/i;
-const RISKY_TARGET = /\b(send|post|reply all|pay|buy|purchase|checkout|place order|delete|remove permanently|publish|submit|transfer)\b/i;
+const RISKY_TARGET = /\b(send|send now|post|reply all|pay|pay now|buy|buy now|purchase|checkout|check out|place (your )?order|confirm (order|payment|purchase)|delete|delete forever|remove permanently|empty (trash|recycle bin)|discard|publish|submit|transfer|wire)\b/i;
+/** Apps where Enter (or Ctrl+Enter) sends what is in the box. */
+const SEND_ON_ENTER = /\b(slack|teams|outlook|gmail|mail|thunderbird|whatsapp|telegram|signal|discord|messenger|messages|imessage|skype|zoom|google chat|chat|linkedin|x\.com|twitter)\b/i;
+const MAX_STEPS = 10;
 
 /**
  * A computer whose app can't join a live session yet: driven through its MCP tools, the same path
@@ -185,7 +189,44 @@ const SERVER_TOOLS: LiveFunction[] = [
   },
   { name: "clear_session_rules", description: "Forget all session rules.", parameters: { type: "OBJECT", properties: {} } },
   { name: "end_session", description: "End Talk mode when the person says they are done.", parameters: { type: "OBJECT", properties: {} } },
+  {
+    name: "remember",
+    description: "Save one short fact for next time on this computer, only when the person asks you to remember something (\"remember that my manager is Dana\", \"always use Outlook\").",
+    parameters: { type: "OBJECT", properties: { fact: { type: "STRING", description: "one short sentence" } }, required: ["fact"] },
+  },
+  {
+    name: "forget",
+    description: "Forget saved facts that contain these words, when the person asks you to forget something.",
+    parameters: { type: "OBJECT", properties: { about: { type: "STRING" } }, required: ["about"] },
+  },
 ];
+
+/** do_steps: several computer actions in one call, run in order, stopping at the first that fails. */
+const DO_STEPS: LiveFunction = {
+  name: "do_steps",
+  description: `Run up to ${MAX_STEPS} computer actions in a row without waiting to look at the screen in between, e.g. press_keys ctrl+k, type_text "Dana", press_keys enter. Stops at the first step that fails or is stopped. Sends and deletes inside still get checked and counted down. Use it whenever you already know the next steps.`,
+  parameters: {
+    type: "OBJECT",
+    properties: {
+      steps: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            action: { type: "STRING", description: "the action's name, e.g. click, type_text, press_keys, scroll, open_app" },
+            element: { type: "STRING" }, x: { type: "NUMBER" }, y: { type: "NUMBER" }, text: { type: "STRING" }, keys: { type: "STRING" },
+            target: { type: "STRING" }, direction: { type: "STRING" }, amount: { type: "NUMBER" }, button: { type: "STRING" }, double: { type: "BOOLEAN" },
+            effect: liveSchema(EFFECT), caption: { type: "STRING" },
+            wait_ms: { type: "NUMBER", description: "pause after this step, 0 to 3000 (for a page or menu to open)" },
+            args_json: { type: "STRING", description: "other arguments as JSON, for actions with different ones" },
+          },
+          required: ["action"],
+        },
+      },
+    },
+    required: ["steps"],
+  },
+};
 
 export interface TalkDeps {
   ctx: Ctx;
@@ -232,6 +273,15 @@ export class TalkSession {
   private model: string;
   private micRate = 16000;
   private micChannels = 1;
+  private speed: Speed = "normal";
+  private view = false;
+  private tapApprove = false;
+  private lastViewAt = 0;
+  private lastWindow = "";
+  private standing = "";
+  private memories = 0;
+  private hasInstructions = false;
+  private approvals = new Map<string, (ok: boolean) => void>();
 
   constructor(private deps: TalkDeps, readonly row: TalkRow) {
     this.id = row.id;
@@ -315,6 +365,10 @@ export class TalkSession {
       this.micRate = h.mic_rate ?? 16000;
       this.micChannels = h.mic_channels ?? 1;
       this.timezone = h.timezone;
+      this.speed = h.speed ?? "normal";
+      const remoteVoice = this.row.origin === "remote" && leg.role === "voice";
+      this.view = remoteVoice && (h.view ?? true);
+      this.tapApprove = remoteVoice && (h.tap_approve ?? true);
     }
     if (leg.role !== "voice") {
       const actions: ActionDecl[] = [];
@@ -363,6 +417,10 @@ export class TalkSession {
     const computer = this.computer!;
     await setTalkComputer(this.deps.ctx.db, this.id, computer.kind);
     this.usedBefore = await speechSecondsThisMonth(this.deps.ctx.db, this.row.account_id);
+    const profile = await getProfile(this.deps.ctx.db, this.row.device_id).catch(() => null);
+    this.standing = profile ? profileText(profile) : "";
+    this.memories = profile?.memories.length ?? 0;
+    this.hasInstructions = Boolean(profile?.instructions.trim());
 
     const functions: LiveFunction[] = [
       ...computer.actions.map((a) => {
@@ -373,6 +431,7 @@ export class TalkSession {
         return { name: a.name, description: a.description, parameters: params };
       }),
       ...SERVER_TOOLS.filter((t) => (t.name === "get_ui_tree" ? computer.kind === "app" : true)),
+      ...(computer.actions.some((a) => a.kind === "act") ? [DO_STEPS] : []),
     ];
     const g = new GeminiLive(
       this.cfg.GEMINI_API_KEY ?? "",
@@ -380,7 +439,7 @@ export class TalkSession {
         model: this.model,
         system: liveSystem({
           spoken: this.spoken, computer: computer.kind, remote: this.row.origin === "remote", timezone: this.timezone,
-          now: new Date().toISOString(), countdown: this.cfg.TALK_COUNTDOWN_S,
+          now: new Date().toISOString(), countdown: this.countdownS, speed: this.speed, standing: this.standing, tapApprove: this.tapApprove,
         }),
         functions,
         spoken: this.spoken,
@@ -442,9 +501,11 @@ export class TalkSession {
       l.send({
         type: "ready", session_id: this.id, role: l.role, model: this.model, computer: computer.kind,
         credits: Math.floor(credits * 100) / 100, free_seconds_left: Math.floor(free), spoken_replies: this.spoken,
+        speed: this.speed, frame_ms: speedProfile(this.speed, this.cfg.TALK_COUNTDOWN_S).frameMs, tap_approve: this.tapApprove && l.role === "voice",
+        profile: { instructions: this.hasInstructions, memories: this.memories },
       });
     }
-    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model });
+    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model, speed: this.speed, tap_approve: this.tapApprove });
     this.meterTimer = setInterval(() => void this.meter(), 10_000);
     if (computer instanceof McpComputer && computer.screenshotTool) this.shotTimer = setInterval(() => void this.mcpScreenshot(), 3000);
     if (computer instanceof McpComputer) void this.mcpScreenshot();
@@ -463,7 +524,8 @@ export class TalkSession {
       if (rms(pcm) > 0.015) this.speech += pcm.length / 32_000;
     } else if (tag === BIN.SCREEN && leg.role !== "voice") {
       this.latestFrame = { mime: "image/jpeg", data: body };
-      if (now - this.lastFrameAt < 700) return;
+      this.sendView(body);
+      if (now - this.lastFrameAt < speedProfile(this.speed, 0).frameMs) return;
       this.lastFrameAt = now;
       this.gemini?.sendFrame(body);
     } else if (tag === BIN.CAMERA) {
@@ -486,13 +548,31 @@ export class TalkSession {
       case "activity":
         return this.gemini?.activity(m.state);
       case "ui_tree":
-        if (leg.role !== "voice") this.uiTree = { window: m.window, tree: m.tree };
+        if (leg.role !== "voice") {
+          this.uiTree = { window: m.window, tree: m.tree };
+          if (m.window) this.lastWindow = m.window;
+        }
         return;
       case "action_result":
         if (this.computer instanceof AppComputer && leg.role !== "voice") this.computer.result(m);
         return;
       case "cancel_action":
+        if (this.approvals.has(m.id)) return this.approvals.get(m.id)!(false);
         return this.computer?.cancel(m.id);
+      case "approve_action":
+        if (leg.role === "computer") return;
+        return this.approvals.get(m.id)?.(true);
+      case "view":
+        if (leg.role === "voice") this.view = m.on && this.row.origin === "remote";
+        return;
+      case "point": {
+        if (leg.role === "computer") return;
+        const where = `[The person tapped the screen at x=${Math.round(m.x)}, y=${Math.round(m.y)} (pixels of the latest frame)${m.note ? `: ${m.note}` : ""}. That's what they mean by "this" or "here".]`;
+        this.recent.push(where);
+        this.log("point", { x: Math.round(m.x), y: Math.round(m.y) });
+        this.computer?.overlay("annotate", { shape: "circle", x: m.x - 30, y: m.y - 30, width: 60, height: 60, label: "" });
+        return this.gemini?.sendNote(where, false);
+      }
       case "paused":
         // The person is using the mouse or keyboard right now (sent per burst of input, cleared
         // shortly after). Listening and video carry on; only actions wait.
@@ -567,6 +647,24 @@ export class TalkSession {
       case "end_session":
         setTimeout(() => void this.end("ended_by_ai"), 1500);
         return { ok: true };
+      case "remember": {
+        const m = await addMemory(this.deps.ctx.db, this.row.account_id, this.row.device_id, String(c.args.fact ?? ""), "talk");
+        if (!m) return { ok: false, error: "Say what to remember." };
+        this.memories = (await getProfile(this.deps.ctx.db, this.row.device_id)).memories.length;
+        this.log("memory", { op: "saved", text: m.text });
+        this.broadcast({ type: "memory", op: "saved", text: m.text, count: this.memories });
+        return { ok: true, saved: m.text, note: "Saved for every AI on this computer. The person can see or reset memories in Settings." };
+      }
+      case "forget": {
+        const about = String(c.args.about ?? "");
+        const n = await forgetMemory(this.deps.ctx.db, this.row.device_id, { match: about });
+        this.memories = (await getProfile(this.deps.ctx.db, this.row.device_id)).memories.length;
+        this.log("memory", { op: "forgotten", text: about.slice(0, 200), deleted: n });
+        if (n) this.broadcast({ type: "memory", op: "forgotten", text: about.slice(0, 200), count: this.memories });
+        return { ok: true, deleted: n };
+      }
+      case "do_steps":
+        return this.doSteps(c.id, c.args.steps);
     }
     const computer = this.computer!;
     const decl = computer.actions.find((a) => a.name === c.name);
@@ -582,34 +680,47 @@ export class TalkSession {
       return { ok: false, error: "A handed-off task is still running on this computer. Ask the person if they want to cancel it first." };
     }
     // Names like send_chat or pai_email count as sends even when the app didn't mark them.
-    const risky = decl.risky || RISKY_NAME.test(c.name) || (typeof c.args.effect === "string" && c.args.effect !== "none") || riskyTarget(c.args);
+    const enterSends = sendsOnEnter(c.name, c.args, this.lastWindow);
+    const risky = decl.risky || RISKY_NAME.test(c.name) || (typeof c.args.effect === "string" && c.args.effect !== "none") || riskyTarget(c.args) || enterSends;
+    let tapped = false;
     if (risky) {
-      this.broadcast({ type: "check", id: c.id, state: "checking", action: describe(c.name, c.args) });
-      const v = await this.check(c.name, c.args);
-      this.broadcast({ type: "check", id: c.id, state: v.approve ? "approved" : "blocked", action: describe(c.name, c.args), reason: v.reason });
-      this.log("check", { action: describe(c.name, c.args), approve: v.approve, reason: v.reason });
+      const args = enterSends && (!c.args.effect || c.args.effect === "none") ? { ...c.args, effect: "send", window: this.lastWindow } : c.args;
+      this.broadcast({ type: "check", id: c.id, state: "checking", action: describe(c.name, args) });
+      const v = await this.check(c.name, args);
+      this.broadcast({ type: "check", id: c.id, state: v.approve ? "approved" : "blocked", action: describe(c.name, args), reason: v.reason });
+      this.log("check", { action: describe(c.name, args), approve: v.approve, reason: v.reason });
       if (!v.approve) return { ok: false, blocked: true, reason: v.reason };
+      if (this.tapApprove && this.voice && this.voice !== this.compLeg) {
+        const ok = await this.askTap(c.id, c.name, args, v.reason);
+        this.log("tap", { action: describe(c.name, args), approved: ok });
+        if (!ok) return { ok: false, status: "cancelled", error: "The person didn't approve it on their phone." };
+        tapped = true;
+      }
     }
     this.acting++;
     let out: Outcome;
     try {
-      out = await this.withCountdown(c.id, c.name, c.args, risky);
+      out = await this.withCountdown(c.id, c.name, c.args, risky, tapped);
     } finally {
       this.acting--;
     }
     this.log("action", { name: c.name, summary: describe(c.name, c.args), ok: out.ok, status: out.status });
     if (out.image) {
       this.gemini?.sendFrame(out.image.data, out.image.mime);
-      if (decl.kind !== "capture") this.latestFrame = out.image;
+      if (decl.kind !== "capture") {
+        this.latestFrame = out.image;
+        this.sendView(out.image.data);
+      }
     }
     if (computer.kind === "mcp" && decl.kind === "act") void this.mcpScreenshot();
     return { ok: out.ok, status: out.status, ...(out.text ? { result: out.text.slice(0, 6000) } : {}) };
   }
 
   /** The app counts down itself; through MCP the server waits and the phone/browser can cancel. */
-  private async withCountdown(id: string, name: string, args: Record<string, unknown>, risky: boolean): Promise<Outcome> {
-    const secs = risky ? this.cfg.TALK_COUNTDOWN_S : 0;
+  private async withCountdown(id: string, name: string, args: Record<string, unknown>, risky: boolean, tapped = false): Promise<Outcome> {
     const computer = this.computer!;
+    // After a tap on the phone, the MCP path runs at once; the app still counts down for anyone at the PC.
+    const secs = risky && !(tapped && computer.kind === "mcp") ? this.countdownS : 0;
     if (computer.kind === "app" || !secs) return computer.run(id, name, args, secs || undefined);
     let cancelled = false;
     const prev = computer.cancel.bind(computer);
@@ -663,6 +774,62 @@ export class TalkSession {
     }
     this.deps.ctx.log.warn({ talk: this.id, errors }, "talk check failed");
     return { approve: false, reason: "The safety check couldn't run, so this step was not done." };
+  }
+
+  private get countdownS(): number {
+    return speedProfile(this.speed, this.cfg.TALK_COUNTDOWN_S).countdown;
+  }
+
+  /** The PC's screen (JPEG, or PNG on the MCP path) to the phone or browser, at most about twice a second. */
+  private sendView(jpeg: Buffer) {
+    if (!this.view || !this.voice || this.voice === this.compLeg) return;
+    const now = Date.now();
+    if (now - this.lastViewAt < 450) return;
+    this.lastViewAt = now;
+    this.voice.sendBinary(BIN.SCREEN_VIEW, jpeg);
+  }
+
+  /** Remote sessions: after the check, a risky step waits for the person's tap on their phone. */
+  private askTap(id: string, name: string, args: Record<string, unknown>, reason: string): Promise<boolean> {
+    const timeout = TAP_TIMEOUT_S;
+    this.voice?.send({ type: "confirm", id, action: describe(name, args), title: plainAction(name, args), effect: String(args.effect ?? "send"), reason, timeout_s: timeout });
+    return new Promise((resolve) => {
+      const t = setTimeout(() => done(false), timeout * 1000);
+      const done = (ok: boolean) => {
+        clearTimeout(t);
+        if (!this.approvals.delete(id)) return;
+        this.voice?.send({ type: "check", id, state: ok ? "approved" : "blocked", action: describe(name, args), reason: ok ? "You approved it." : "Not approved on the phone." });
+        resolve(ok);
+      };
+      this.approvals.set(id, done);
+    });
+  }
+
+  /** Several computer actions in a row; stops at the first one that doesn't finish. */
+  private async doSteps(id: string, raw: unknown): Promise<Record<string, unknown>> {
+    if (!Array.isArray(raw) || !raw.length) return { ok: false, error: "do_steps needs steps." };
+    const steps = raw.slice(0, MAX_STEPS);
+    const results: Record<string, unknown>[] = [];
+    const t0 = Date.now();
+    for (let i = 0; i < steps.length; i++) {
+      if (this.state !== "live") break;
+      const s = (steps[i] ?? {}) as Record<string, unknown>;
+      const name = String(s.action ?? "");
+      const decl = this.computer?.actions.find((a) => a.name === name);
+      if (!decl || name === "do_steps") {
+        results.push({ step: i + 1, action: name, ok: false, error: `Unknown action ${name}.` });
+        break;
+      }
+      const args = stepArgs(s);
+      const r = await this.handleCall({ id: `${id}.${i + 1}`, name, args });
+      results.push({ step: i + 1, action: name, ...r });
+      if (!r.ok) break;
+      const wait = Math.max(0, Math.min(3000, Number(s.wait_ms ?? 0) || 0));
+      if (i < steps.length - 1) await sleep(wait || 120);
+    }
+    const ok = results.length === steps.length && results.every((r) => r.ok);
+    this.log("steps", { count: steps.length, done: results.filter((r) => r.ok).length, ms: Date.now() - t0 });
+    return { ok, done: results.filter((r) => r.ok).length, of: steps.length, results, ...(raw.length > MAX_STEPS ? { note: `Only the first ${MAX_STEPS} steps ran.` } : {}) };
   }
 
   private async taskDone(): Promise<boolean> {
@@ -724,6 +891,7 @@ export class TalkSession {
     const data = Buffer.from(img.data, "base64");
     this.latestFrame = { mime: img.mime, data };
     this.gemini?.sendFrame(data, img.mime);
+    this.sendView(data);
   }
 
   private freeLeft(): number {
@@ -756,6 +924,7 @@ export class TalkSession {
     const wasLive = this.state === "live";
     this.state = "ended";
     this.joinWaiter?.();
+    for (const done of this.approvals.values()) done(false);
     clearInterval(this.meterTimer);
     clearInterval(this.shotTimer);
     clearInterval(this.taskWatch);
@@ -805,6 +974,57 @@ function riskyTarget(args: Record<string, unknown>): boolean {
     if (typeof v === "string" && RISKY_TARGET.test(v)) return true;
   }
   return false;
+}
+
+const TAP_TIMEOUT_S = 90;
+
+/** Pressing Enter (or Ctrl+Enter) in a chat or mail app sends what's in the box. */
+export function sendsOnEnter(name: string, args: Record<string, unknown>, window: string): boolean {
+  if (!/key|press/i.test(name)) return false;
+  const keys = String(args.keys ?? args.key ?? args.text ?? "").toLowerCase().replace(/\s+/g, "");
+  if (!/(^|\+)(enter|return)$/.test(keys) || /shift\+/.test(keys)) return false;
+  const where = `${window} ${String(args.window ?? "")} ${String(args.target ?? "")}`;
+  return SEND_ON_ENTER.test(where);
+}
+
+/** One do_steps entry to an action's arguments. */
+export function stepArgs(s: Record<string, unknown>): Record<string, unknown> {
+  let extra: Record<string, unknown> = {};
+  if (typeof s.args_json === "string" && s.args_json.trim()) {
+    try {
+      const v = JSON.parse(s.args_json);
+      if (v && typeof v === "object" && !Array.isArray(v)) extra = v as Record<string, unknown>;
+    } catch {
+      /* ignored: the flat fields still apply */
+    }
+  }
+  const out: Record<string, unknown> = { ...extra };
+  for (const [k, v] of Object.entries(s)) {
+    if (["action", "args_json", "wait_ms"].includes(k) || v === undefined || v === null || v === "") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** The step in plain words, for the phone's Approve card. */
+export function plainAction(name: string, args: Record<string, unknown>): string {
+  const q = (v: unknown) => `"${String(v).slice(0, 160)}"`;
+  const where = args.window ? ` in ${String(args.window).slice(0, 80)}` : args.target ? ` on ${String(args.target).slice(0, 80)}` : "";
+  switch (name) {
+    case "click":
+      return args.element ? `Click ${q(args.element)}${where}` : `Click at ${Math.round(Number(args.x))}, ${Math.round(Number(args.y))}${where}`;
+    case "press_keys":
+      return `Press ${String(args.keys ?? "").replace(/\+/g, " + ")}${where}`;
+    case "type_text":
+      return `Type ${q(args.text ?? "")}${where}`;
+    case "send_chat":
+      return `Send ${q(args.text ?? "")}${args.to ? ` to ${String(args.to).slice(0, 80)}` : ""}${args.window ? ` in ${String(args.window).slice(0, 80)}` : ""}`;
+    default: {
+      const { caption: _c, effect: _e, ...rest } = args;
+      const bits = Object.entries(rest).filter(([, v]) => typeof v === "string" || typeof v === "number").map(([k, v]) => `${k} ${q(v)}`).slice(0, 4);
+      return `${name.replace(/^(pai|ghost)_/, "").replace(/_/g, " ")}${bits.length ? `: ${bits.join(", ")}` : ""}`;
+    }
+  }
 }
 
 function describe(name: string, args: Record<string, unknown>): string {

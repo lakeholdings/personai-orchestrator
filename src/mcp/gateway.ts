@@ -12,6 +12,7 @@ import { checkKey, noteKeyUse, type KeyAuth } from "../store/keys.js";
 import { newId } from "../util/crypto.js";
 import type { SessionInfo } from "../relay/bus.js";
 import type { UsageEvent } from "../metering/meter.js";
+import { getProfile, profileText } from "../store/profiles.js";
 
 type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
@@ -160,8 +161,19 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
     if (useSse) return streamReply(ctx, req, reply, session, rpc, started, bytesIn, usage);
 
     const r = await ctx.hub.request(session, rpc as { id: unknown }, ctx.config.MCP_REPLY_TIMEOUT_S * 1000);
+    if (isInit && r.kind === "reply") await addStandingInstructions(ctx, key.device_id, r.payload);
     return finish(reply, rpc, r, started, bytesIn, usage);
   });
+}
+
+/** Outside AIs get the person's standing instructions and memory for this computer too. */
+async function addStandingInstructions(ctx: Ctx, deviceId: string, payload: unknown): Promise<void> {
+  const result = (payload as { result?: { instructions?: unknown } } | null)?.result;
+  if (!result || typeof result !== "object") return;
+  const standing = profileText(await getProfile(ctx.db, deviceId).catch(() => ({ instructions: "", memories: [], updated_at: null })));
+  if (!standing) return;
+  const own = typeof result.instructions === "string" ? result.instructions : "";
+  result.instructions = `${own}\n\n${standing}`.trim();
 }
 
 /** Rebuilds a lost session under its old id: opens it on the computer and re-runs the handshake. */

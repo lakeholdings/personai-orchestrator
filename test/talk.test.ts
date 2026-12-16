@@ -7,7 +7,7 @@ import { creditBalance, grantCredits } from "../src/agent/store.js";
 import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/agent/types.js";
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
 import { BIN } from "../src/talk/protocol.js";
-import { liveSchema, toMono16k } from "../src/talk/session.js";
+import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
 
 /** Stands in for Gemini Live: records what the server sends and lets a test push messages back. */
 class FakeLive {
@@ -349,14 +349,22 @@ describe("Talk mode from a phone or browser", () => {
 
     live.toolCall("m1", "ghost_click", { x: 5, effect: "none" });
     expect(await live.response("m1")).toMatchObject({ ok: true, result: "did ghost_click" });
-    // pai_email is a send tool: checked, then counted down on the phone, which can cancel it.
+    // pai_email is a send tool: checked, then it waits for a tap on the phone, which can say no.
     live.push({ serverContent: { inputTranscription: { text: "email the #design-team notes" } } });
     live.push({ serverContent: { turnComplete: true } });
     live.toolCall("m2", "pai_email", { op: "send" });
-    const cd = await voice.next("countdown");
-    voice.send({ type: "cancel_action", id: cd.id });
+    const cf = await voice.next("confirm");
+    expect(cf).toMatchObject({ id: "m2", timeout_s: 90 });
+    voice.send({ type: "cancel_action", id: cf.id });
     expect(await live.response("m2")).toMatchObject({ ok: false, status: "cancelled" });
     expect(calls).not.toContain("pai_email");
+    // Approved with a tap: runs at once (no second countdown on the MCP path).
+    live.toolCall("m3", "pai_email", { op: "send" });
+    voice.send({ type: "approve_action", id: (await voice.next("confirm")).id });
+    expect(await live.response("m3")).toMatchObject({ ok: true });
+    expect(calls).toContain("pai_email");
+    // The phone sees the PC's screen.
+    expect(voice.audio.some((b) => b[0] === BIN.SCREEN_VIEW)).toBe(true);
     voice.send({ type: "stop" });
     await voice.next("ended");
     await pc.close();
@@ -369,6 +377,99 @@ describe("Talk mode from a phone or browser", () => {
     const other = await seedAccount(h, "acct_talk_other", 1);
     expect((await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, other)).status).toBe(404);
     expect((await json(h, "POST", "/v1/talk/sessions", {})).status).toBe(401);
+  });
+});
+
+describe("Talk: speed, accuracy and memory", () => {
+  it("runs several steps in one call and stops at the first that fails", async () => {
+    const { c } = await appSession({ speed: "fast" });
+    const setup = live.setups.at(-1);
+    expect(setup.tools[0].functionDeclarations.some((f: any) => f.name === "do_steps")).toBe(true);
+    expect(setup.systemInstruction.parts[0].text).toMatch(/FAST/);
+    live.toolCall("d1", "do_steps", { steps: [
+      { action: "press_keys", keys: "ctrl+k" }, { action: "type_text", text: "Dana", wait_ms: 10 }, { action: "press_keys", keys: "down" },
+    ] });
+    for (const [n, name] of [[1, "press_keys"], [2, "type_text"]] as const) {
+      const a = await c.next("action", (m) => m.id === `d1.${n}`);
+      expect(a.name).toBe(name);
+      c.send({ type: "action_result", id: a.id, ok: true });
+    }
+    const third = await c.next("action", (m) => m.id === "d1.3");
+    c.send({ type: "action_result", id: third.id, ok: false, text: "no list" });
+    expect(await live.response("d1")).toMatchObject({ ok: false, done: 2, of: 3 });
+
+    live.toolCall("d2", "do_steps", { steps: [{ action: "make_coffee" }, { action: "press_keys", keys: "a" }] });
+    expect(await live.response("d2")).toMatchObject({ ok: false, done: 0 });
+    c.close();
+  });
+
+  it("treats Enter in a chat app as a send, with the fast countdown", async () => {
+    const { c, ready } = await appSession({ speed: "fast" });
+    expect(ready).toMatchObject({ speed: "fast", frame_ms: 350 });
+    c.bin(BIN.SCREEN, Buffer.from("frame"));
+    c.send({ type: "ui_tree", window: "Slack | #general", tree: {} });
+    await new Promise((r) => setTimeout(r, 100));
+    const before = checker.checks.length;
+    live.toolCall("e1", "press_keys", { keys: "Enter" });
+    expect(await live.response("e1")).toMatchObject({ ok: false, blocked: true });
+    expect(checker.checks.length).toBe(before + 1);
+    expect(checker.checks.at(-1)).toMatch(/"effect":"send"/);
+    // Shift+Enter is a new line, not a send.
+    live.toolCall("e2", "press_keys", { keys: "shift+enter" });
+    c.send({ type: "action_result", id: (await c.next("action", (m) => m.id === "e2")).id, ok: true });
+    expect(await live.response("e2")).toMatchObject({ ok: true });
+    expect(checker.checks.length).toBe(before + 1);
+    c.close();
+  });
+
+  it("remembers facts for every AI on the computer and puts standing instructions in the prompt", async () => {
+    await json(h, "PUT", "/v1/devices/me/instructions", { instructions: "Use Outlook for email." }, deviceToken);
+    const { c, ready } = await appSession({ speed: "careful" });
+    expect(ready.profile).toMatchObject({ instructions: true });
+    const sys = live.setups.at(-1).systemInstruction.parts[0].text;
+    expect(sys).toMatch(/Use Outlook for email\./);
+    expect(sys).toMatch(/CAREFUL/);
+    live.toolCall("k1", "remember", { fact: "Kate is my sister" });
+    expect(await live.response("k1")).toMatchObject({ ok: true, saved: "Kate is my sister" });
+    expect(await c.next("memory")).toMatchObject({ op: "saved", count: 1 });
+    const p = await json(h, "GET", "/v1/devices/me/profile", undefined, deviceToken);
+    expect(p.body.memories[0]).toMatchObject({ text: "Kate is my sister", source: "talk" });
+    live.toolCall("k2", "forget", { about: "kate" });
+    expect(await live.response("k2")).toMatchObject({ ok: true, deleted: 1 });
+    c.close();
+    await json(h, "PUT", "/v1/devices/me/instructions", { instructions: "" }, deviceToken);
+  });
+
+  it("phone taps point at the screen", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    const join = await pc.next("talk_join");
+    const voice = await new TalkClient().open(r.body.ws_url);
+    const computer = await new TalkClient().open(`${join.ws_url}?ticket=${join.ticket}`);
+    computer.send({ type: "hello" });
+    voice.send({ type: "hello" });
+    expect(await voice.next("ready")).toMatchObject({ tap_approve: true });
+    computer.bin(BIN.SCREEN, Buffer.from("jpeg-frame"));
+    await waitFor(async () => voice.audio.some((b) => b[0] === BIN.SCREEN_VIEW), 3000);
+    voice.send({ type: "point", x: 400, y: 300 });
+    expect(await computer.next("overlay", (m) => m.op === "annotate")).toMatchObject({ args: { shape: "circle", x: 370, y: 270 } });
+    await waitFor(async () => live.received.some((m) => JSON.stringify(m).includes("tapped the screen at x=400")), 3000);
+    voice.send({ type: "view", on: false });
+    voice.close();
+    await pc.close();
+  });
+});
+
+describe("Talk helpers", () => {
+  it("knows which Enter sends", () => {
+    expect(sendsOnEnter("press_keys", { keys: "enter" }, "Microsoft Teams")).toBe(true);
+    expect(sendsOnEnter("press_keys", { keys: "ctrl+enter" }, "Inbox - Outlook")).toBe(true);
+    expect(sendsOnEnter("press_keys", { keys: "enter" }, "Notepad")).toBe(false);
+    expect(sendsOnEnter("press_keys", { keys: "tab" }, "Slack")).toBe(false);
+    expect(sendsOnEnter("type_text", { text: "enter" }, "Slack")).toBe(false);
+  });
+  it("turns a step into arguments", () => {
+    expect(stepArgs({ action: "click", element: "OK", wait_ms: 5, args_json: '{"button":"right"}', x: null })).toEqual({ element: "OK", button: "right" });
   });
 });
 
@@ -420,5 +521,14 @@ describe("liveSchema", () => {
     expect(liveSchema({ type: "object", properties: { a: { type: ["string", "null"], format: "uri" }, b: { type: "array" } }, required: ["a"], $schema: "x" })).toEqual({
       type: "OBJECT", properties: { a: { type: "STRING" }, b: { type: "ARRAY", items: { type: "STRING" } } }, required: ["a"],
     });
+  });
+});
+
+describe("plainAction", () => {
+  it("says the step in plain words", async () => {
+    const { plainAction } = await import("../src/talk/session.js");
+    expect(plainAction("press_keys", { keys: "ctrl+enter", window: "Outlook" })).toBe("Press ctrl + enter in Outlook");
+    expect(plainAction("click", { element: "Send" })).toBe('Click "Send"');
+    expect(plainAction("pai_email", { op: "send", to: "dana@x.com" })).toBe('email: op "send", to "dana@x.com"');
   });
 });

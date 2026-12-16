@@ -16,7 +16,18 @@ export const BIN = {
   CAMERA: 0x03,
   /** down: spoken reply, 16-bit LE mono PCM, 24 kHz (only with spoken replies on) */
   SPEECH: 0x11,
+  /** down (phone or browser): the PC's screen as JPEG, so the person sees what the AI sees */
+  SCREEN_VIEW: 0x12,
 } as const;
+
+export type Speed = "careful" | "normal" | "fast";
+
+/** How a speed changes the session: frames accepted, countdown before risky steps. */
+export function speedProfile(speed: Speed, countdown: number): { frameMs: number; countdown: number } {
+  if (speed === "careful") return { frameMs: 1000, countdown: countdown ? countdown + 2 : 0 };
+  if (speed === "fast") return { frameMs: 350, countdown: countdown ? Math.max(1, Math.min(countdown, 2)) : 0 };
+  return { frameMs: 700, countdown };
+}
 
 /** An action the computer side can run locally, as advertised by the app. */
 export const ActionDecl = z.object({
@@ -47,6 +58,12 @@ export const ClientMsg = z.discriminatedUnion("type", [
     mic_channels: z.number().int().min(1).max(8).optional(),
     timezone: z.string().max(100).optional(),
     locale: z.string().max(40).optional(),
+    /** Voice side: careful (slower, says each step), normal, or fast (batches, shorter countdown). */
+    speed: z.enum(["careful", "normal", "fast"]).optional(),
+    /** Phone or browser: send the PC's screen down (0x12). Default on for remote sessions. */
+    view: z.boolean().optional(),
+    /** Phone or browser: risky steps wait for a tap on Approve (default on for remote sessions). */
+    tap_approve: z.boolean().optional(),
   }).passthrough(),
   z.object({ type: z.literal("text"), text: z.string().trim().min(1).max(4000) }),
   /** Push-to-talk: the key went down / up. */
@@ -65,6 +82,12 @@ export const ClientMsg = z.discriminatedUnion("type", [
     image: z.string().max(4_000_000).optional(),
     image_mime: z.string().max(40).optional(),
   }),
+  /** Phone or browser: the person tapped Approve on a risky step (see the confirm message). */
+  z.object({ type: z.literal("approve_action"), id: z.string().max(100) }),
+  /** Phone or browser: the person tapped a point on the screen view (pixels of the last 0x12 frame). */
+  z.object({ type: z.literal("point"), x: z.number().min(0).max(20000), y: z.number().min(0).max(20000), note: z.string().max(300).optional() }),
+  /** Phone or browser: turn the screen view on or off (saves data). */
+  z.object({ type: z.literal("view"), on: z.boolean() }),
   /** Stop a pending action, e.g. during the countdown before a send (phone/browser side). */
   z.object({ type: z.literal("cancel_action"), id: z.string().max(100) }),
   /** The person paused the AI by taking the mouse or keyboard, or resumed. */
@@ -76,7 +99,9 @@ export type ClientMsg = z.infer<typeof ClientMsg>;
 
 /** Messages the server sends (documented; listed here for reference and tests). */
 export type ServerMsg =
-  | { type: "ready"; session_id: string; role: "voice" | "computer" | "both"; model: string; computer: "app" | "mcp" | "waiting"; credits: number; free_seconds_left: number; spoken_replies: boolean }
+  | { type: "ready"; session_id: string; role: "voice" | "computer" | "both"; model: string; computer: "app" | "mcp" | "waiting"; credits: number; free_seconds_left: number; spoken_replies: boolean; speed: Speed; frame_ms: number; tap_approve: boolean; profile: { instructions: boolean; memories: number } }
+  | { type: "confirm"; id: string; action: string; title: string; effect: string; reason: string; timeout_s: number }
+  | { type: "memory"; op: "saved" | "forgotten"; text: string; count: number }
   | { type: "computer"; state: "app" | "mcp" | "offline" }
   | { type: "action"; id: string; name: string; args: Record<string, unknown>; caption?: string; countdown_s?: number }
   | { type: "overlay"; op: string; args: Record<string, unknown> }
