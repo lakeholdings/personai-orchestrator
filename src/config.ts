@@ -87,6 +87,11 @@ const Env = z.object({
   TALK_JOIN_WAIT_MS: z.coerce.number().int().min(0).default(5000),
   /** Gemini Live price per million tokens, for measuring cost per minute (not confirmed). */
   GEMINI_LIVE_PRICES_JSON: z.string().default('{"input":3,"output":12}'),
+  // ---- Enterprise fleets (organizations)
+  /** Computers a new organization may enroll until the website sets its entitlements (test servers: 100). */
+  ORG_DEFAULT_COMPUTERS: z.coerce.number().int().min(0).optional(),
+  /** Longest an enrollment token may live. */
+  ENROLL_TOKEN_MAX_DAYS: z.coerce.number().int().positive().default(90),
   /** Credits the test account starts with (test servers only). */
   TEST_WELCOME_CREDITS: z.coerce.number().min(0).default(500),
 });

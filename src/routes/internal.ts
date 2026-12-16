@@ -10,6 +10,15 @@ import { splitSecrets, verify } from "../util/signing.js";
 import { getAccount, setEntitlements, subscriptionFor, upsertAccount } from "../store/accounts.js";
 import { devicesForAccount, unlinkDevice } from "../store/devices.js";
 import { mintUserToken, revokeSession } from "../store/userTokens.js";
+import { createOrg, getOrg, membersOf, ownerCount, removeMember, roleIn, setMember, toWireMember } from "../store/orgs.js";
+
+const OrgBody = z.object({
+  name: z.string().trim().min(1).max(100),
+  owner_account_id: z.string().min(1).max(100),
+  /** Until entitlements are set for the organization's account. */
+  computers_allowed: z.number().int().min(0).max(1_000_000).default(1),
+});
+const MemberBody = z.object({ role: z.enum(["owner", "admin", "member"]) });
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -36,7 +45,7 @@ const EntitlementsBody = z.object({
   current_period_end: ts.nullish(),
   grace_ends_at: ts.nullish(),
   cancel_at_period_end: z.boolean().default(false),
-  computers_allowed: z.number().int().min(0).max(1000),
+  computers_allowed: z.number().int().min(0).max(1_000_000),
   hosted_ai: z.record(z.string(), z.unknown()).default({}),
   byok_allowed: z.boolean().default(false),
   max_file_mb: z.number().int().min(1).max(512).default(512),
@@ -143,6 +152,55 @@ export async function internalRoutes(app: FastifyInstance, ctx: Ctx) {
       }
       await ctx.db.query("update user_tokens set revoked_at = now() where account_id = $1 and revoked_at is null", [a.id]);
       return { status: 202, body: { ok: true } };
+    }));
+
+    // ---- organizations (enterprise fleets). The organization's id is also its account id, so its
+    // entitlements are set with PUT /internal/v1/accounts/:id/entitlements like any account.
+    r.put<{ Params: { id: string } }>("/internal/v1/orgs/:id", idempotent(async (req) => {
+      const b = OrgBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      const id = idOf(req);
+      if (!/^org_[A-Za-z0-9_-]{4,60}$/.test(id)) return { status: 400, body: { error: "bad_request", message: "organization ids start with org_" } };
+      const owner = await getAccount(ctx.db, b.data.owner_account_id);
+      if (!owner || owner.status !== "active") return { status: 404, body: { error: "unknown_account" } };
+      const existingAccount = await getAccount(ctx.db, id);
+      const existingOrg = (await ctx.db.query("select 1 from orgs where id = $1", [id])).rowCount;
+      if (existingAccount && !existingOrg) return { status: 409, body: { error: "id_in_use" } };
+      const org = await createOrg(ctx.db, { id, name: b.data.name, owner_id: owner.id, computers_allowed: b.data.computers_allowed });
+      return { status: 200, body: { ok: true, org: { id: org.id, name: org.name } } };
+    }));
+
+    r.get<{ Params: { id: string } }>("/internal/v1/orgs/:id", async (req, reply) => {
+      const org = await getOrg(ctx.db, idOf(req));
+      if (!org) return reply.code(404).send({ error: "not_found" });
+      return {
+        org: { id: org.id, name: org.name, created_at: org.created_at },
+        members: (await membersOf(ctx.db, org.id)).map(toWireMember),
+        subscription: await subscriptionFor(ctx.db, org.id),
+      };
+    });
+
+    r.put<{ Params: { id: string; account: string } }>("/internal/v1/orgs/:id/members/:account", idempotent(async (req) => {
+      const b = MemberBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request" } };
+      const { account } = req.params as { account: string };
+      if (!(await getOrg(ctx.db, idOf(req)))) return { status: 404, body: { error: "not_found" } };
+      const person = await getAccount(ctx.db, account);
+      if (!person || person.status !== "active") return { status: 404, body: { error: "unknown_account" } };
+      if ((await roleIn(ctx.db, idOf(req), account)) === "owner" && b.data.role !== "owner" && (await ownerCount(ctx.db, idOf(req))) <= 1) {
+        return { status: 409, body: { error: "last_owner" } };
+      }
+      await setMember(ctx.db, idOf(req), account, b.data.role, "internal");
+      return { status: 200, body: { ok: true } };
+    }));
+
+    r.delete<{ Params: { id: string; account: string } }>("/internal/v1/orgs/:id/members/:account", idempotent(async (req) => {
+      const { account } = req.params as { account: string };
+      const role = await roleIn(ctx.db, idOf(req), account);
+      if (!role) return { status: 404, body: { error: "not_found" } };
+      if (role === "owner" && (await ownerCount(ctx.db, idOf(req))) <= 1) return { status: 409, body: { error: "last_owner" } };
+      await removeMember(ctx.db, idOf(req), account);
+      return { status: 200, body: { ok: true } };
     }));
 
     r.post("/internal/v1/user-tokens", idempotent(async (req) => {

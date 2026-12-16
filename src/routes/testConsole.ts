@@ -119,13 +119,24 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx, agent?: 
   );
 
   /** Makes sure the test account exists with an active plan, and signs the console in as it. */
-  app.post("/test/api/session", { preHandler: apiGuard }, async () => {
+  app.post<{ Querystring: { as?: string } }>("/test/api/session", { preHandler: apiGuard }, async (req, reply) => {
     await ensureTestAccount(ctx);
-    const t = await mintUserToken(ctx.db, { account_id: TEST_ACCOUNT, session_id: "test-console", scopes: ["owner", "approve"] });
+    // ?as=<name>: another test person (their own account, no computers), for organization and
+    // tenant-isolation checks. Without it: the one test account.
+    let account = TEST_ACCOUNT;
+    if (req.query.as) {
+      const slug = req.query.as.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
+      if (!slug) return reply.code(400).send({ error: "bad_request" });
+      account = `acct_test_${slug}`;
+      if (!(await getAccount(ctx.db, account))) {
+        await upsertAccount(ctx.db, { id: account, email: `${slug}@person.ai.local`, display_name: req.query.as.slice(0, 60), status: "active", stripe_customer_id: null });
+      }
+    }
+    const t = await mintUserToken(ctx.db, { account_id: account, session_id: `test-console:${account}`, scopes: ["owner", "approve"] });
     return {
       token: t.token,
       expires_at: t.expires_at,
-      account_id: TEST_ACCOUNT,
+      account_id: account,
       backend_url: ctx.config.PUBLIC_API_URL,
       relay_url: ctx.config.RELAY_PUBLIC_URL,
       mcp_url: ctx.config.MCP_PUBLIC_URL,

@@ -378,4 +378,56 @@ create table device_memories (
 create index device_memories_device on device_memories(device_id, created_at);
 `,
   },
+  {
+    id: "010_orgs",
+    sql: `
+-- Organizations (enterprise fleets). An organization is a tenant: it has its own account row
+-- with the same id, so every computer, key, task, usage row and credit it owns is scoped by that
+-- account id like any other account. People reach it through their membership.
+create table orgs (
+  id text primary key references accounts(id) on delete cascade,
+  name text not null,
+  created_by text not null,
+  settings jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  deleted_at timestamptz
+);
+create table org_members (
+  org_id text not null references orgs(id) on delete cascade,
+  account_id text not null references accounts(id) on delete cascade,
+  role text not null check (role in ('owner','admin','member')),
+  added_by text,
+  added_at timestamptz not null default now(),
+  removed_at timestamptz,
+  primary key (org_id, account_id)
+);
+create index org_members_account on org_members(account_id) where removed_at is null;
+-- A user token that acts for an organization: account_id is the org, via_account the person.
+-- It stops working the moment that person is removed from the org.
+alter table user_tokens add column if not exists via_account text;
+alter table user_tokens add column if not exists org_id text;
+-- Fleet enrollment: a PC presents one of these (silent install) and joins the org. Hashed only.
+create table enrollment_tokens (
+  id text primary key,
+  org_id text not null references orgs(id) on delete cascade,
+  token_sha256 text not null unique,
+  prefix text not null,
+  label text not null,
+  max_uses int,
+  uses int not null default 0,
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  created_by text not null,
+  created_at timestamptz not null default now(),
+  last_used_at timestamptz
+);
+create index enrollment_tokens_org on enrollment_tokens(org_id, created_at desc);
+-- A stable id the PC sends (a hash of its Windows MachineGuid), so a repeat install reuses the
+-- same computer instead of adding a duplicate.
+alter table devices add column if not exists machine_id text;
+alter table devices add column if not exists enrolled_via text;
+create unique index devices_account_machine on devices(account_id, machine_id)
+  where unlinked_at is null and machine_id is not null;
+`,
+  },
 ];

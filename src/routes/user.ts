@@ -28,6 +28,13 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
     req.user = u;
   };
 
+  /** Organization members (not owners/admins) use the computers but don't manage them. */
+  const manager = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (req.user!.org_id && !req.user!.scopes.includes("owner")) {
+      return reply.code(403).send({ error: "forbidden", message: "Only an owner or admin of the organization can do that." });
+    }
+  };
+
   /** A device of the signed-in account, or a 404 (never reveals other accounts' devices). */
   const ownDevice = async (req: FastifyRequest, id: string) => {
     const d = await deviceById(ctx.db, id);
@@ -53,14 +60,14 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       };
     });
 
-    r.post<{ Params: { code: string } }>("/v1/link/:code/approve", async (req, reply) => {
+    r.post<{ Params: { code: string } }>("/v1/link/:code/approve", { preHandler: manager }, async (req, reply) => {
       const b = z.object({ name: z.string().trim().min(1).max(100).optional() }).safeParse(req.body ?? {});
       if (!b.success) return reply.code(400).send({ error: "bad_request" });
       const res = await decideLink(ctx.db, req.params.code, req.user!.account_id, "approve", b.data.name);
       return linkAnswer(reply, res);
     });
 
-    r.post<{ Params: { code: string } }>("/v1/link/:code/deny", async (req, reply) => {
+    r.post<{ Params: { code: string } }>("/v1/link/:code/deny", { preHandler: manager }, async (req, reply) => {
       return linkAnswer(reply, await decideLink(ctx.db, req.params.code, req.user!.account_id, "deny"));
     });
 
@@ -77,7 +84,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       return { devices: out };
     });
 
-    r.patch<{ Params: { id: string } }>("/v1/devices/:id", async (req, reply) => {
+    r.patch<{ Params: { id: string } }>("/v1/devices/:id", { preHandler: manager }, async (req, reply) => {
       const b = Name.safeParse(req.body);
       if (!b.success) return reply.code(400).send({ error: "bad_request" });
       const d = await ownDevice(req, req.params.id);
@@ -87,7 +94,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       return { ok: true };
     });
 
-    r.delete<{ Params: { id: string } }>("/v1/devices/:id", async (req, reply) => {
+    r.delete<{ Params: { id: string } }>("/v1/devices/:id", { preHandler: manager }, async (req, reply) => {
       const d = await ownDevice(req, req.params.id);
       if (!d) return reply.code(404).send({ error: "not_found" });
       await unlinkDevice(ctx.db, d.id);
@@ -99,7 +106,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
     // ---- keys
     r.get("/v1/keys", async (req) => ({ keys: await keysForAccount(ctx.db, req.user!.account_id) }));
 
-    r.post<{ Params: { id: string } }>("/v1/devices/:id/keys", async (req, reply) => {
+    r.post<{ Params: { id: string } }>("/v1/devices/:id/keys", { preHandler: manager }, async (req, reply) => {
       const b = CreateKeyRequest.safeParse(req.body);
       if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
       const d = await ownDevice(req, req.params.id);
@@ -112,7 +119,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       return { key, record, mcp_url: ctx.config.MCP_PUBLIC_URL };
     });
 
-    r.delete<{ Params: { id: string } }>("/v1/keys/:id", async (req, reply) => {
+    r.delete<{ Params: { id: string } }>("/v1/keys/:id", { preHandler: manager }, async (req, reply) => {
       const k = await revokeKey(ctx.db, req.params.id, { account_id: req.user!.account_id });
       if (!k) return reply.code(404).send({ error: "not_found" });
       await afterKeyRevoked(ctx, k.id, k.device_id);

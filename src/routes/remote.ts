@@ -36,7 +36,7 @@ export async function remoteRoutes(app: FastifyInstance, ctx: Ctx) {
 }
 
 /** Shared by both pages: sign-in with a token from the website, or the test console's cookie. */
-const AUTH_JS = String.raw`
+export const AUTH_JS = String.raw`
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const auth = { token: null };
@@ -44,9 +44,13 @@ const auth = { token: null };
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("token")) { sessionStorage.setItem("pai_t", h.get("token")); history.replaceState(null, "", location.pathname + location.search); }
   auth.token = sessionStorage.getItem("pai_t");
+  const as = new URLSearchParams(location.search).get("as") || "";
+  if (sessionStorage.getItem("pai_as") !== as) { auth.token = null; sessionStorage.removeItem("pai_t"); sessionStorage.setItem("pai_as", as); }
 })();
 async function signIn() {
-  const r = await fetch("/test/api/session", { method: "POST" }).catch(() => null);
+  // Test servers only: ?as=<name> signs the console in as a separate test person (tenant isolation checks).
+  const as = new URLSearchParams(location.search).get("as");
+  const r = await fetch("/test/api/session" + (as ? "?as=" + encodeURIComponent(as) : ""), { method: "POST" }).catch(() => null);
   if (r && r.ok) { auth.token = (await r.json()).token; sessionStorage.setItem("pai_t", auth.token); return true; }
   return false;
 }
@@ -75,7 +79,7 @@ async function showSignIn(box, after) {
 }
 `;
 
-const BASE_CSS = String.raw`
+export const BASE_CSS = String.raw`
 :root { --ink:#16130F; --coral:#FF5A3C; --paper:#F6F3EE; --night:#121110; --card:#1d1b19; --line:#2c2926; --mute:#9c958d; --ok:#3fb37f; --bad:#e5533d; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin:0; background:var(--night); color:var(--paper); font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
@@ -94,7 +98,7 @@ button:disabled { opacity:.45; }
 .mute { color:var(--mute); }
 `;
 
-const LOGO = `<span class="brand">${ICON}<span>person<b>.</b>ai</span></span>`;
+export const LOGO = `<span class="brand">${ICON}<span>person<b>.</b>ai</span></span>`;
 
 export const REMOTE_HTML = String.raw`<!DOCTYPE html>
 <html lang="en">
