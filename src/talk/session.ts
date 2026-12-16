@@ -263,6 +263,8 @@ export class TalkSession {
   private modGate: Promise<Verdict> | null = null;
   /** Risky steps counting down right now: saying "stop" cancels them. */
   private counting = new Set<string>();
+  /** The wait for the PC's app is over (it's driven through MCP); a late join is refused. */
+  private joinClosed = false;
   private moderator?: Moderator;
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
@@ -320,7 +322,9 @@ export class TalkSession {
     const leg = new Leg(ws, role);
     if (this.state === "ended") return leg.close(4000, "ended");
     if ((role !== "computer" && this.voice) || (role !== "voice" && this.compLeg)) return leg.close(4001, "already connected");
-    if (role === "computer" && this.state !== "waiting" && this.state !== "starting") return leg.close(4002, "not needed");
+    // Once the server has started driving the PC through MCP, a late app is turned away, so no
+    // step can run on both paths.
+    if (role === "computer" && ((this.state !== "waiting" && this.state !== "starting") || this.joinClosed)) return leg.close(4002, "not needed");
     if (role !== "computer") this.voice = leg;
     if (role !== "voice") this.compLeg = leg;
     let helloSeen = false;
@@ -395,6 +399,7 @@ export class TalkSession {
         this.log("actions_dropped", { dropped: dropped.slice(0, 20) });
         leg.send({ type: "error", code: "bad_action", message: `Ignored actions: ${dropped.join("; ").slice(0, 500)}` });
       }
+      if (this.computer || this.joinClosed) return leg.close(4002, "not needed");
       this.computer = new AppComputer(leg, actions.length ? actions : DEFAULT_ACTIONS);
       this.joinWaiter?.();
     }
@@ -413,6 +418,7 @@ export class TalkSession {
     });
     this.joinWaiter = undefined;
     if (this.computer) return;
+    this.joinClosed = true;
     // The app didn't join: drive the computer through MCP.
     const c = new McpComputer(this.deps.makeComputer?.(this.row.account_id, this.row.device_id) ?? new Computer(this.deps.ctx, this.row.account_id, this.row.device_id));
     await c.open();
