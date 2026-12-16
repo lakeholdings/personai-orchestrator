@@ -133,11 +133,17 @@ describe.skipIf(!browser)("Phone remote in a browser", () => {
     await page.waitForSelector("#dev option", { state: "attached" });
     expect(await page.inputValue("#dev")).toBe(deviceId);
 
+    // The PC says its Talk mode is off: the session starts on the remote tools at once, and the
+    // phone says how to make steps faster.
+    pc.send({ type: "status", paused: false, user_active: false, sessions: 0, app_version: "0.1.6", talk: false });
+    await waitFor(async () => (await h.db.query("select last_status from devices where id = $1", [deviceId])).rows[0]?.last_status?.talk === false, 3000);
+
     // Typing starts a session; the message waits for it and reaches the AI.
     const setups = live.setups.length;
     await page.fill("#text", "email the #design-team notes");
     await page.click("#send");
-    await expect.poll(() => page.textContent("#st"), { timeout: 8000 }).toMatch(/Live/);
+    await expect.poll(() => page.textContent("#st"), { timeout: 8000 }).toMatch(/Live \(remote tools, slower\)/);
+    await expect.poll(() => page.textContent("#log")).toMatch(/turn on Talk mode in the person\.ai app on this computer/);
     expect(live.setups.length).toBe(setups + 1);
     await waitFor(async () => live.received.some((m) => JSON.stringify(m).includes("email the #design-team notes")), 5000);
 
