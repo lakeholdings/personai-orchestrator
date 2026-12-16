@@ -120,6 +120,10 @@ class McpComputer implements ComputerSide {
       kind: /screenshot|zoom|see\b/i.test(t.name) ? ("capture" as const) : ("act" as const),
       risky: RISKY_NAME.test(t.name),
     }));
+    // Cards show on the person's phone (this path has no overlay on the PC).
+    for (const d of DEFAULT_ACTIONS.filter((x) => x.name === "show_card")) {
+      if (!this.actions.some((x) => x.name === d.name)) this.actions.push(d);
+    }
   }
 
   get screenshotTool(): string | undefined {

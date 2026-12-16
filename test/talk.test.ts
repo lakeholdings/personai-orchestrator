@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import WebSocket, { WebSocketServer } from "ws";
-import { FakePc, json, linkComputer, seedAccount, startHarness, waitFor, type Harness } from "./helpers.js";
+import WebSocket from "ws";
+import { FakeLive, FakePc, json, linkComputer, seedAccount, startHarness, waitFor, type Harness } from "./helpers.js";
 import { AgentService } from "../src/agent/runner.js";
 import { Router } from "../src/agent/router.js";
 import { creditBalance, grantCredits } from "../src/agent/store.js";
@@ -8,49 +8,6 @@ import type { ActorSession, ModelChoice, Part, Provider, ToolDef } from "../src/
 import { TALK_CHECK_SYSTEM } from "../src/talk/prompts.js";
 import { BIN } from "../src/talk/protocol.js";
 import { liveSchema, sendsOnEnter, stepArgs, toMono16k } from "../src/talk/session.js";
-
-/** Stands in for Gemini Live: records what the server sends and lets a test push messages back. */
-class FakeLive {
-  wss!: WebSocketServer;
-  url = "";
-  setups: any[] = [];
-  received: any[] = [];
-  sockets: WebSocket[] = [];
-  async start() {
-    this.wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    await new Promise((r) => this.wss.once("listening", r));
-    this.url = `ws://127.0.0.1:${(this.wss.address() as { port: number }).port}/live`;
-    this.wss.on("connection", (ws, req) => {
-      if (!/key=gem-test/.test(req.url ?? "")) return ws.close(1008, "bad key");
-      this.sockets.push(ws);
-      ws.on("message", (d) => {
-        const m = JSON.parse(d.toString());
-        if (m.setup) {
-          this.setups.push(m.setup);
-          ws.send(JSON.stringify({ setupComplete: {} }));
-          ws.send(JSON.stringify({ sessionResumptionUpdate: { newHandle: `h${this.setups.length}`, resumable: true } }));
-        } else this.received.push(m);
-      });
-    });
-  }
-  get ws() {
-    return this.sockets[this.sockets.length - 1]!;
-  }
-  push(m: unknown) {
-    this.ws.send(JSON.stringify(m));
-  }
-  toolCall(id: string, name: string, args: Record<string, unknown>) {
-    this.push({ toolCall: { functionCalls: [{ id, name, args }] } });
-  }
-  async response(id: string): Promise<any> {
-    let r: any;
-    await waitFor(async () => {
-      r = this.received.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((f: any) => f.id === id);
-      return !!r;
-    }, 8000);
-    return r.response;
-  }
-}
 
 /** The careful checker: approves only when the screenshot text and request agree on #design-team. */
 class FakeChecker implements Provider {

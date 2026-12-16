@@ -197,7 +197,7 @@ a.hist { display:block; padding:10px 0; border-bottom:1px solid var(--line); col
 </div>
 <script>
 ${AUTH_JS}
-const s = { ws: null, rec: null, play: null, playAt: 0, stream: null, node: null, live: false, holding: false, aiLine: null, aiText: "", view: null, confirm: null, speed: "normal", devs: [] };
+const s = { ws: null, rec: null, play: null, playAt: 0, stream: null, node: null, live: false, holding: false, hands: false, starting: false, speaking: false, pending: [], aiLine: null, aiText: "", view: null, confirm: null, speed: "normal", devs: [] };
 function line(cls, html) {
   const d = document.createElement("div"); d.className = "m " + cls; d.innerHTML = html;
   $("log").appendChild(d); $("log").scrollTop = 1e9; return d;
@@ -250,47 +250,77 @@ $("img").onclick = (e) => {
   note("You pointed at the screen.");
 };
 
-async function start() {
+async function getMic() {
+  try { return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+  catch { return null; }
+}
+// The microphone joins when there is one; without it the session still runs and you type.
+async function attachMic() {
+  if (!s.stream || !s.rec || s.node) return;
+  const per = Math.round(s.rec.sampleRate / 10);
+  const code = "class M extends AudioWorkletProcessor{constructor(){super();this.b=[]}process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++)this.b.push(c[k]);if(this.b.length>=" + per + "){const o=new Int16Array(this.b.length);for(let k=0;k<this.b.length;k++){const v=Math.max(-1,Math.min(1,this.b[k]));o[k]=v<0?v*32768:v*32767}this.port.postMessage(o.buffer,[o.buffer]);this.b=[]}}return true}}registerProcessor('m',M)";
+  await s.rec.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  if (!s.rec || s.node) return;
+  s.node = new AudioWorkletNode(s.rec, "m");
+  s.node.port.onmessage = (e) => {
+    if (!s.ws || s.ws.readyState !== 1 || (!s.hands && !s.holding)) return;
+    const pcm = new Uint8Array(e.data); const out = new Uint8Array(pcm.length + 1); out[0] = 1; out.set(pcm, 1); s.ws.send(out);
+  };
+  s.rec.createMediaStreamSource(s.stream).connect(s.node);
+}
+async function start(withMic) {
   const dev = $("dev").value;
-  if (!dev) return note("Link a computer first.", true);
-  $("log").innerHTML = "";
-  try { s.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-  catch { return note("Allow the microphone to talk. You can still type.", true); }
-  let r;
-  try { r = await api("POST", "/v1/talk/sessions", { device_id: dev }); } catch (e) { stopAll(); return note("Sign in again.", true); }
-  if (r.status !== 201) { stopAll(); return note((r.data && r.data.message) || "Couldn't start (" + r.status + ").", true); }
-  $("st").textContent = "Connecting...";
-  s.rec = new AudioContext();
-  s.play = new AudioContext();
-  const ws = new WebSocket(r.data.ws_url.replace(/^wss?:\/\/[^/]+/, location.origin.replace(/^http/, "ws")));
-  ws.binaryType = "arraybuffer"; s.ws = ws;
-  const hands = $("handsfree").checked;
-  ws.onopen = async () => {
-    ws.send(JSON.stringify({ type: "hello", spoken_replies: $("spoken").checked, input: hands ? "open_mic" : "push_to_talk", speed: s.speed, view: true, tap_approve: true,
-      mic_rate: s.rec.sampleRate, mic_channels: 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language }));
-    const per = Math.round(s.rec.sampleRate / 10);
-    const code = "class M extends AudioWorkletProcessor{constructor(){super();this.b=[]}process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++)this.b.push(c[k]);if(this.b.length>=" + per + "){const o=new Int16Array(this.b.length);for(let k=0;k<this.b.length;k++){const v=Math.max(-1,Math.min(1,this.b[k]));o[k]=v<0?v*32768:v*32767}this.port.postMessage(o.buffer,[o.buffer]);this.b=[]}}return true}}registerProcessor('m',M)";
-    await s.rec.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
-    s.node = new AudioWorkletNode(s.rec, "m");
-    s.node.port.onmessage = (e) => {
-      if (!s.ws || s.ws.readyState !== 1 || (!hands && !s.holding)) return;
-      const pcm = new Uint8Array(e.data); const out = new Uint8Array(pcm.length + 1); out[0] = 1; out.set(pcm, 1); s.ws.send(out);
+  if (!dev) { note("Link a computer first.", true); return false; }
+  if (s.starting) return false;
+  s.starting = true;
+  try {
+    $("log").innerHTML = "";
+    // Audio starts inside the tap (phones refuse it later).
+    s.rec = new AudioContext();
+    s.play = new AudioContext();
+    if (withMic) {
+      s.stream = await getMic();
+      if (!s.stream) note("Allow the microphone to talk. You can type meanwhile.", true);
+    }
+    let r;
+    try { r = await api("POST", "/v1/talk/sessions", { device_id: dev }); } catch (e) { stopAll(); note("Sign in again.", true); return false; }
+    if (r.status !== 201) { stopAll(); note((r.data && r.data.message) || "Couldn't start (" + r.status + ").", true); return false; }
+    $("st").textContent = "Connecting...";
+    const ws = new WebSocket(r.data.ws_url.replace(/^wss?:\/\/[^/]+/, location.origin.replace(/^http/, "ws")));
+    ws.binaryType = "arraybuffer"; s.ws = ws;
+    s.hands = $("handsfree").checked;
+    ws.onopen = async () => {
+      ws.send(JSON.stringify({ type: "hello", spoken_replies: $("spoken").checked, input: s.hands ? "open_mic" : "push_to_talk", speed: s.speed, view: true, tap_approve: true,
+        mic_rate: s.rec.sampleRate, mic_channels: 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language }));
+      await attachMic().catch(() => note("The microphone couldn't start. You can type.", true));
     };
-    s.rec.createMediaStreamSource(s.stream).connect(s.node);
-  };
-  ws.onmessage = (e) => {
-    if (typeof e.data !== "string") { const u = new Uint8Array(e.data); if (u[0] === 0x11) playPcm(u); else if (u[0] === 0x12) showFrame(u); return; }
-    onMsg(JSON.parse(e.data));
-  };
-  ws.onclose = () => stopAll();
+    ws.onmessage = (e) => {
+      if (typeof e.data !== "string") { const u = new Uint8Array(e.data); if (u[0] === 0x11) playPcm(u); else if (u[0] === 0x12) showFrame(u); return; }
+      onMsg(JSON.parse(e.data));
+    };
+    ws.onclose = () => stopAll();
+    return true;
+  } finally {
+    s.starting = false;
+  }
+}
+// Typed messages wait for the session to be ready instead of getting lost.
+function sendText(t) {
+  line("you", esc(t));
+  if (s.live && s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "text", text: t }));
+  else s.pending.push(t);
 }
 function onMsg(m) {
   if (m.type === "ready") {
-    s.live = true; $("stop").hidden = false; $("talk").textContent = $("handsfree").checked ? "Listening..." : "Hold to talk";
-    $("talk").classList.toggle("live", $("handsfree").checked);
+    const open = s.hands && !!s.stream;
+    s.live = true; $("stop").hidden = false; $("talk").textContent = open ? "Listening..." : "Hold to talk";
+    $("talk").classList.toggle("live", open);
     $("st").textContent = "Live" + (m.computer === "mcp" ? " (remote tools, slower)" : "");
     $("usage").textContent = Math.round(m.free_seconds_left / 60) + " free min left";
     if (m.profile && (m.profile.instructions || m.profile.memories)) note("Using your standing instructions" + (m.profile.memories ? " and " + m.profile.memories + " memories" : "") + ".");
+    for (const t of s.pending.splice(0)) s.ws.send(JSON.stringify({ type: "text", text: t }));
+    // Still holding the button that started the session: the speech starts now.
+    if (s.holding && !s.hands) { s.ws.send(JSON.stringify({ type: "activity", state: "start" })); s.speaking = true; }
   } else if (m.type === "transcript" && m.who === "you") { if (m.final) { s.aiLine = null; line("you", esc(m.text)); } }
   else if (m.type === "transcript" && m.who === "ai") {
     if (!s.aiLine) { s.aiText = ""; s.aiLine = line("ai", ""); }
@@ -299,7 +329,7 @@ function onMsg(m) {
   else if (m.type === "interrupted") { s.playAt = 0; if (s.play) { s.play.close(); s.play = new AudioContext(); } }
   else if (m.type === "overlay" && m.op === "show_card") { s.aiLine = null; line("card", (m.args.title ? "<b>" + esc(m.args.title) + "</b>" : "") + esc(m.args.body || "")); }
   else if (m.type === "check") {
-    if (m.state === "checking") note("Checking before it " + verb(m.action) + "...");
+    if (m.state === "checking") note({ send: "Checking before it sends...", delete: "Checking before it deletes..." }[verb(m.action)] || "Checking this step first...");
     else if (m.state === "blocked") { note("Stopped: " + (m.reason || "not approved"), true); closeSheet(m.id); }
     else closeSheet(m.id);
   }
@@ -333,7 +363,7 @@ function stopAll() {
   try { s.stream && s.stream.getTracks().forEach((t) => t.stop()); } catch {}
   try { s.rec && s.rec.close(); } catch {}
   try { s.play && s.play.close(); } catch {}
-  s.ws = s.rec = s.play = s.stream = s.node = null; s.live = false; s.holding = false;
+  s.ws = s.rec = s.play = s.stream = s.node = null; s.live = false; s.holding = false; s.speaking = false; s.pending = [];
   $("stop").hidden = true; $("talk").classList.remove("live"); $("talk").textContent = $("handsfree").checked ? "Start talking" : "Hold to talk";
   $("st").textContent = "Not connected"; closeSheet();
 }
@@ -341,34 +371,48 @@ $("stop").onclick = () => { if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.st
 const talk = $("talk");
 talk.onpointerdown = async (e) => {
   e.preventDefault();
-  if (!s.ws) { await start(); if (!$("handsfree").checked) { s.holding = true; talk.classList.add("live"); } return; }
-  if ($("handsfree").checked) return;
+  if (!s.ws) {
+    if (!(await start(true)) || !s.stream) return;
+    if (!$("handsfree").checked) { s.holding = true; talk.classList.add("live"); }
+    return;
+  }
+  if (!s.stream) {
+    // Started by typing: the microphone joins on the first press.
+    s.stream = await getMic();
+    if (!s.stream) return note("Allow the microphone to talk. You can still type.", true);
+    await attachMic().catch(() => {});
+  }
+  if (s.hands) return;
   s.holding = true; talk.classList.add("live");
-  if (s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "activity", state: "start" }));
+  if (s.live && s.ws.readyState === 1) { s.ws.send(JSON.stringify({ type: "activity", state: "start" })); s.speaking = true; }
 };
 const release = () => {
-  if ($("handsfree").checked || !s.holding) return;
+  if (s.hands || !s.holding) return;
   s.holding = false; talk.classList.remove("live");
-  if (s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "activity", state: "end" }));
+  if (s.speaking && s.ws && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "activity", state: "end" }));
+  s.speaking = false;
 };
 talk.onpointerup = release; talk.onpointercancel = release; talk.onpointerleave = release;
 $("send").onclick = async () => {
   const t = $("text").value.trim(); if (!t) return;
-  if (!s.ws) { await start(); await new Promise((r) => setTimeout(r, 1500)); }
-  if (s.ws && s.ws.readyState === 1) { s.ws.send(JSON.stringify({ type: "text", text: t })); line("you", esc(t)); $("text").value = ""; }
+  $("text").value = "";
+  if (!s.ws && !(await start(false))) { $("text").value = t; return; }
+  sendText(t);
 };
 $("text").onkeydown = (e) => { if (e.key === "Enter") $("send").onclick(); };
 
 // ---- settings: standing instructions, memory, history
 $("more").onclick = async () => { $("panel").classList.add("open"); await loadProfile(); await loadHistory(); };
 $("close").onclick = () => $("panel").classList.remove("open");
-async function loadProfile() {
+async function loadProfile(keepText) {
   const dev = $("dev").value; if (!dev) return;
+  if (!keepText) $("instr").disabled = true;
   const r = await api("GET", "/v1/devices/" + encodeURIComponent(dev) + "/profile");
+  $("instr").disabled = false;
   if (r.status !== 200) return;
-  $("instr").value = r.data.instructions || "";
+  if (!keepText) $("instr").value = r.data.instructions || "";
   $("mems").innerHTML = (r.data.memories || []).map((m) => '<div class="mem"><span>' + esc(m.text) + '</span><button data-id="' + esc(m.id) + '">Forget</button></div>').join("") || '<p class="mute">Nothing yet. Say "remember that..." while talking.</p>';
-  for (const b of document.querySelectorAll("#mems button")) b.onclick = async () => { await api("DELETE", "/v1/devices/" + encodeURIComponent(dev) + "/memories/" + encodeURIComponent(b.dataset.id)); loadProfile(); };
+  for (const b of document.querySelectorAll("#mems button")) b.onclick = async () => { await api("DELETE", "/v1/devices/" + encodeURIComponent(dev) + "/memories/" + encodeURIComponent(b.dataset.id)); loadProfile(true); };
 }
 $("saveinstr").onclick = async () => {
   const r = await api("PUT", "/v1/devices/" + encodeURIComponent($("dev").value) + "/instructions", { instructions: $("instr").value });
@@ -376,9 +420,9 @@ $("saveinstr").onclick = async () => {
 };
 $("addmem").onclick = async () => {
   const t = $("newmem").value.trim(); if (!t) return;
-  await api("POST", "/v1/devices/" + encodeURIComponent($("dev").value) + "/memories", { text: t }); $("newmem").value = ""; loadProfile();
+  await api("POST", "/v1/devices/" + encodeURIComponent($("dev").value) + "/memories", { text: t }); $("newmem").value = ""; loadProfile(true);
 };
-$("resetmem").onclick = async () => { await api("DELETE", "/v1/devices/" + encodeURIComponent($("dev").value) + "/memories"); loadProfile(); };
+$("resetmem").onclick = async () => { await api("DELETE", "/v1/devices/" + encodeURIComponent($("dev").value) + "/memories"); loadProfile(true); };
 async function loadHistory() {
   const [t, k] = await Promise.all([api("GET", "/v1/talk/sessions?limit=10"), api("GET", "/v1/tasks?limit=10").catch(() => ({ data: {} }))]);
   const name = (id) => (s.devs.find((d) => d.id === id) || {}).name || "computer";
