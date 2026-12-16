@@ -379,7 +379,46 @@ create index device_memories_device on device_memories(device_id, created_at);
 `,
   },
   {
-    id: "010_orgs",
+    id: "010_sms",
+    sql: `
+-- SMS requests (Sendblue). A phone number belongs to one account once its owner confirms a code.
+create table sms_senders (
+  phone text primary key,                 -- E.164
+  account_id text not null references accounts(id) on delete cascade,
+  verified_at timestamptz,
+  code_sha256 text,
+  code_expires_at timestamptz,
+  attempts int not null default 0,
+  device_id text references devices(id) on delete set null,  -- the PC this phone's requests go to
+  pending_prompt text,                    -- a request waiting for the person to pick a PC
+  created_at timestamptz not null default now()
+);
+create index sms_senders_account on sms_senders(account_id);
+-- Inbound message ids already handled, so a webhook retry never starts a task twice.
+create table sms_inbound (
+  message_handle text primary key,
+  at timestamptz not null default now()
+);
+`,
+  },
+  {
+    id: "011_freemium_billing",
+    sql: `
+-- Freemium credits (2026-12-14): how many tasks may run at once across the account, and the
+-- auto-refill settings Replit sends with entitlements.
+alter table entitlements add column concurrent_tasks int not null default 1;
+alter table entitlements add column auto_refill jsonb not null default '{}'::jsonb;
+-- A credit posted by the website (credit_id) counts once, whatever its reason.
+create unique index credit_ledger_credit_once on credit_ledger(account_id, ref) where kind <> 'model_use';
+-- When the last credits_low event went out, so a balance hovering under the line sends one, not hundreds.
+create table credit_alerts (
+  account_id text primary key references accounts(id) on delete cascade,
+  low_sent_at timestamptz
+);
+`,
+  },
+  {
+    id: "012_orgs",
     sql: `
 -- Organizations (enterprise fleets). An organization is a tenant: it has its own account row
 -- with the same id, so every computer, key, task, usage row and credit it owns is scoped by that

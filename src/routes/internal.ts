@@ -19,6 +19,7 @@ const OrgBody = z.object({
   computers_allowed: z.number().int().min(0).max(1_000_000).default(1),
 });
 const MemberBody = z.object({ role: z.enum(["owner", "admin", "member"]) });
+import { CREDIT_REASONS, postCredits } from "../billing.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -49,7 +50,29 @@ const EntitlementsBody = z.object({
   hosted_ai: z.record(z.string(), z.unknown()).default({}),
   byok_allowed: z.boolean().default(false),
   max_file_mb: z.number().int().min(1).max(512).default(512),
+  /** Freemium: tasks at once across the account (free 1, Plus 3). */
+  concurrent_tasks: z.number().int().min(1).max(1000).optional(),
+  auto_refill: z
+    .object({
+      enabled: z.boolean(),
+      amount_cents: z.number().int().min(0).max(1_000_000).optional(),
+      when_below_credits: z.number().min(0).max(1_000_000).optional(),
+      monthly_cap_cents: z.number().int().min(0).max(100_000_000).optional(),
+    })
+    .optional(),
 });
+
+const CreditBody = z
+  .object({
+    credit_id: z.string().min(1).max(200),
+    amount_cents: z.number().int().min(-10_000_000).max(10_000_000),
+    reason: z.enum(CREDIT_REASONS),
+    stripe_payment_intent: z.string().max(200).nullish(),
+    at: ts.nullish(),
+  })
+  .refine((b) => (b.reason === "refund" ? b.amount_cents < 0 : b.amount_cents > 0), {
+    message: "amount_cents must be negative for a refund and positive otherwise",
+  });
 
 const UserTokenBody = z.object({
   account_id: z.string().min(1).max(100),
@@ -139,6 +162,17 @@ export async function internalRoutes(app: FastifyInstance, ctx: Ctx) {
       });
       if (applied) await stateChangedForAccount(ctx, idOf(req));
       return { status: 200, body: { ok: true, applied } };
+    }));
+
+    // Credits the website sold or granted (internal-api.md §2). 1 credit = 1 cent. credit_id counts once.
+    r.post<{ Params: { id: string } }>("/internal/v1/accounts/:id/credits", idempotent(async (req) => {
+      const b = CreditBody.safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      if (!(await getAccount(ctx.db, idOf(req)))) return { status: 404, body: { error: "unknown_account" } };
+      const { applied, balance } = await postCredits(ctx.db, {
+        account_id: idOf(req), credit_id: b.data.credit_id, credits: b.data.amount_cents, reason: b.data.reason, at: b.data.at,
+      });
+      return { status: 200, body: { ok: true, applied, balance_cents: Math.floor(balance * 100) / 100 } };
     }));
 
     r.delete<{ Params: { id: string } }>("/internal/v1/accounts/:id", idempotent(async (req) => {

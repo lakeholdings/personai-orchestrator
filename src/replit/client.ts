@@ -13,7 +13,8 @@ export interface ReplitEvent {
     | "daily_cap_reached"
     | "byok_key_failed"
     | "account_flagged"
-    | "job_news";
+    | "job_news"
+    | "credits_low";
   account_id: string;
   at: string;
   data: Record<string, unknown>;

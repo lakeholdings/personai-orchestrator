@@ -214,6 +214,9 @@ describe("MCP gateway", () => {
       const d = await json(h, "GET", "/v1/devices", undefined, user);
       return d.body.devices.some((x: any) => x.status?.paused === true && x.online);
     });
+    // The reported version replaces the one from linking (automatic updates show up).
+    const d = await json(h, "GET", "/v1/devices", undefined, user);
+    expect(d.body.devices[0].app_version).toBe("0.2.0");
   });
 
   it("rate limits a key", async () => {

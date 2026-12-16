@@ -42,8 +42,9 @@ export async function createOrg(
       [id, owner.rows[0].email, p.name],
     );
     await client.query(
-      `insert into entitlements (account_id, plan, status, computers_allowed, source_event_at)
-       values ($1, 'enterprise', 'active', $2, to_timestamp(0)) on conflict (account_id) do nothing`,
+      // A fleet runs one task per PC at a time, so tasks at once follows the computer count.
+      `insert into entitlements (account_id, plan, status, computers_allowed, concurrent_tasks, source_event_at)
+       values ($1, 'enterprise', 'active', $2, greatest(1, least($2, 1000)), to_timestamp(0)) on conflict (account_id) do nothing`,
       [id, p.computers_allowed],
     );
     const r = await client.query<OrgRow>(
