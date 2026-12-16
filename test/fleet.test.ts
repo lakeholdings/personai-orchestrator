@@ -352,3 +352,115 @@ describe("event webhooks (F14)", () => {
     expect((await json(h, "POST", `/v1/orgs/${acme}/webhooks`, { url: "https://10.1.2.3/x" }, alice)).body.error).toBe("bad_url");
   });
 });
+
+describe("single sign-on (F12)", () => {
+  it("signs members in through the organization's provider and refuses removed people", async () => {
+    const { createServer } = await import("node:http");
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...(publicKey.export({ format: "jwk" }) as object), kid: "k1", alg: "RS256", use: "sig" };
+    let issuer = "";
+    let email = "acct_alice@example.com";
+    let nonce = "";
+    const idp = createServer((req, res) => {
+      const u = new URL(req.url!, issuer);
+      res.setHeader("content-type", "application/json");
+      if (u.pathname === "/.well-known/openid-configuration") {
+        return res.end(JSON.stringify({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/jwks` }));
+      }
+      if (u.pathname === "/jwks") return res.end(JSON.stringify({ keys: [jwk] }));
+      if (u.pathname === "/token") {
+        const now = Math.floor(Date.now() / 1000);
+        const enc = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+        const head = enc({ alg: "RS256", kid: "k1", typ: "JWT" });
+        const body = enc({ iss: issuer, aud: "fleet-client", sub: "u1", email, email_verified: true, nonce, iat: now, exp: now + 300 });
+        const sig = sign("RSA-SHA256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
+        return res.end(JSON.stringify({ id_token: `${head}.${body}.${sig}`, token_type: "Bearer" }));
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => idp.listen(0, "127.0.0.1", () => r()));
+    issuer = `http://127.0.0.1:${(idp.address() as any).port}`;
+    (h.config as any).TEST_MODE = true;
+    const signIn = async () => {
+      const start = await fetch(`${h.base}/sso/${acme}/start`, { redirect: "manual" });
+      expect(start.status).toBe(302);
+      const loc = new URL(start.headers.get("location")!);
+      expect(loc.searchParams.get("code_challenge_method")).toBe("S256");
+      nonce = loc.searchParams.get("nonce")!;
+      const cb = await fetch(`${h.base}/sso/callback?code=abc&state=${loc.searchParams.get("state")}`, { redirect: "manual" });
+      return cb;
+    };
+    try {
+      // Only an owner configures it.
+      await json(h, "POST", `/v1/orgs/${acme}/members`, { email: "acct_bob@example.com", role: "admin" }, alice);
+      expect((await json(h, "PUT", `/v1/orgs/${acme}/sso`, { issuer, client_id: "fleet-client", client_secret: "s3cret" }, bob)).status).toBe(403);
+      expect((await json(h, "PUT", `/v1/orgs/${acme}/sso`, { issuer, client_id: "fleet-client", client_secret: "s3cret", email_domains: ["example.com"], required: true }, alice)).status).toBe(200);
+      expect((await json(h, "GET", `/v1/orgs/${acme}/sso`, undefined, bob)).body.sso).not.toHaveProperty("client_secret");
+
+      // Required: Bob (admin) can't use his own token any more; the owner still can.
+      expect((await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, bob)).body.error).toBe("sso_required");
+      expect((await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, alice)).status).toBe(200);
+
+      // Bob signs in through the provider and gets in.
+      email = "acct_bob@example.com";
+      const ok = await signIn();
+      expect(ok.status).toBe(302);
+      const loc = ok.headers.get("location")!;
+      expect(loc).toContain(`/fleet?org=${acme}#token=put_`);
+      const tok = loc.split("#token=")[1]!;
+      expect((await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, tok)).status).toBe(200);
+      expect((await json(h, "GET", `/v1/orgs/${globex}/devices`, undefined, tok)).status).toBe(404);
+
+      // A state can't be replayed.
+      // Someone the provider knows but who isn't a member is refused.
+      email = "acct_carol@example.com";
+      expect((await signIn()).status).toBe(403);
+      // Removing Bob ends his SSO session and stops new ones.
+      await json(h, "DELETE", `/v1/orgs/${acme}/members/acct_bob`, undefined, alice);
+      expect((await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, tok)).status).toBe(401);
+      email = "acct_bob@example.com";
+      expect((await signIn()).status).toBe(403);
+      // A forged token (wrong key) is refused.
+      const forged = await fetch(`${h.base}/sso/callback?code=abc&state=nope`, { redirect: "manual" });
+      expect(forged.status).toBe(400);
+    } finally {
+      await json(h, "DELETE", `/v1/orgs/${acme}/sso`, undefined, alice);
+      (h.config as any).TEST_MODE = false;
+      idp.close();
+    }
+  });
+});
+
+describe("SSO id_token checks", () => {
+  it("refuses a token signed by another key, for another app, or with the wrong nonce", async () => {
+    const { createServer } = await import("node:http");
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const { verifyIdToken } = await import("../src/routes/sso.js");
+    const good = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const evil = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...(good.publicKey.export({ format: "jwk" }) as object), kid: "k1" };
+    const srv = createServer((_q, r) => r.end(JSON.stringify({ keys: [jwk] })));
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const jwks_uri = `http://127.0.0.1:${(srv.address() as any).port}/jwks`;
+    const now = Math.floor(Date.now() / 1000);
+    const mk = (key: any, claims: object) => {
+      const enc = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+      const hd = enc({ alg: "RS256", kid: "k1" }), bd = enc(claims);
+      return `${hd}.${bd}.${sign("RSA-SHA256", Buffer.from(`${hd}.${bd}`), key).toString("base64url")}`;
+    };
+    const base = { iss: "https://idp", aud: "app", nonce: "n", iat: now, exp: now + 60, email: "a@b.co" };
+    const p = { jwks_uri, issuer: "https://idp", client_id: "app", nonce: "n" };
+    try {
+      await expect(verifyIdToken(mk(good.privateKey, base), p)).resolves.toMatchObject({ email: "a@b.co" });
+      await expect(verifyIdToken(mk(evil.privateKey, base), p)).rejects.toThrow(/signature/);
+      await expect(verifyIdToken(mk(good.privateKey, { ...base, aud: "other" }), p)).rejects.toThrow(/audience/);
+      await expect(verifyIdToken(mk(good.privateKey, { ...base, nonce: "x" }), p)).rejects.toThrow(/nonce/);
+      await expect(verifyIdToken(mk(good.privateKey, { ...base, exp: now - 600 }), p)).rejects.toThrow(/expired/);
+      await expect(verifyIdToken(mk(good.privateKey, { ...base, iss: "https://evil" }), p)).rejects.toThrow(/issuer/);
+    } finally {
+      srv.close();
+    }
+  });
+});

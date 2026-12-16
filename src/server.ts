@@ -5,6 +5,7 @@ import { talkRoutes } from "./routes/talk.js";
 import { profileRoutes } from "./routes/profile.js";
 import { remoteRoutes } from "./routes/remote.js";
 import { orgRoutes } from "./routes/orgs.js";
+import { ssoRoutes } from "./routes/sso.js";
 import { fleetPageRoutes } from "./routes/fleetPage.js";
 import { smsRoutes } from "./routes/sms.js";
 import { SmsService } from "./sms/service.js";
@@ -109,6 +110,7 @@ export async function buildApp(
   await app.register(async (a) => profileRoutes(a, full));
   await app.register(async (a) => remoteRoutes(a, full));
   await app.register(async (a) => orgRoutes(a, full));
+  await app.register(async (a) => ssoRoutes(a, full));
   await app.register(async (a) => fleetPageRoutes(a, full));
   const sms = new SmsService(full, agent, smsSender);
   await app.register(async (a) => smsRoutes(a, full, sms));

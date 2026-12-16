@@ -23,6 +23,7 @@ import { checkUserToken, mintOrgToken, type OrgRole } from "../store/userTokens.
 import { afterKeyRevoked } from "./device.js";
 import { newId } from "../util/crypto.js";
 import { fleetUsage } from "../store/fleetUsage.js";
+import { ssoFor } from "./sso.js";
 import { ORG_EVENT_TYPES, checkWebhookUrl, orgEvent, testWebhook } from "../store/orgEvents.js";
 import { randomString } from "../util/crypto.js";
 import { auditRows, auditCsv } from "../store/audit.js";
@@ -90,6 +91,11 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
     const role = await roleIn(ctx.db, req.params.org, u.person_id);
     const org = role ? await getOrg(ctx.db, req.params.org) : null;
     if (!role || !org) return reply.code(404).send({ error: "not_found" });
+    // SSO required: only a sign-in through the organization's provider gets in (owners keep a way in).
+    if (role !== "owner" && !(u.org_id === org.id && u.session_id.startsWith("sso:"))) {
+      const sso = await ssoFor(ctx, org.id);
+      if (sso?.required) return reply.code(403).send({ error: "sso_required", message: "Sign in through your organization's single sign-on.", sign_in_url: `${ctx.config.PUBLIC_API_URL.replace(/\/$/, "")}/sso/${encodeURIComponent(org.id)}/start` });
+    }
     req.org = org;
     req.orgRole = role;
   };
@@ -148,6 +154,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
       /** A token that acts for the organization (its computers, tasks, Talk, approvals, remote page). */
       o.post<{ Params: { org: string } }>("/v1/orgs/:org/session", async (req) => {
         const t = await mintOrgToken(ctx.db, { org_id: req.org!.id, person_id: req.user!.person_id, session_id: req.user!.session_id });
+        // (An SSO session's id starts with "sso:", so a token made from it still counts as SSO.)
         return { token: t.token, expires_at: t.expires_at.toISOString(), account_id: req.org!.id, role: req.orgRole };
       });
 

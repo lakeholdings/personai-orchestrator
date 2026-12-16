@@ -53,6 +53,8 @@ pre.code { background:#0b0a09; border:1px solid var(--line); border-radius:10px;
 #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:var(--paper); color:var(--ink); padding:10px 16px; border-radius:12px; font-weight:500; display:none; }
 dialog { background:var(--night); color:var(--paper); border:1px solid var(--line); border-radius:16px; padding:18px; max-width:640px; width:92vw; }
 dialog::backdrop { background:rgba(0,0,0,.6); }
+.stat input:not([type=checkbox]) { background:var(--night); border:1px solid var(--line); border-radius:10px; padding:9px 11px; }
+.stat code { color:var(--paper); }
 dialog h3 { margin:0 0 10px; }
 dialog .row { display:grid; gap:6px; margin:10px 0; }
 dialog .actions { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; }
@@ -340,6 +342,27 @@ async function showSettings() {
   $("body").innerHTML = '<div class="stat"><label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" id="un"' + (on ? " checked" : "") + '> Unattended mode</label>' +
     '<span>On: the fleet\'s PCs work with no one at them. AI work doesn\'t wait for a local person, and "are you sure?" requests come to this organization\'s owners and admins. Denied or unanswered requests never run.</span></div>';
   $("un").onchange = async (e) => { await call("PATCH", O(""), { settings: { unattended: e.target.checked } }); toast("Saved. PCs pick it up within seconds."); };
+  const q = await call("GET", O("/sso"));
+  const c = q.data.sso || {};
+  const own = S.role === "owner";
+  const box = document.createElement("div");
+  box.className = "stat"; box.style.marginTop = "12px";
+  box.innerHTML = '<b style="font-size:17px">Single sign-on (OpenID Connect)</b><span>Okta, Microsoft Entra ID, Google Workspace and other OpenID providers. People sign in with the provider and must still be members here.</span>' +
+    '<div class="row" style="display:grid;gap:8px;margin-top:10px">' +
+    '<input id="si" placeholder="Issuer, e.g. https://acme.okta.com" value="' + esc(c.issuer || "") + '"' + (own ? "" : " disabled") + '>' +
+    '<input id="sc" placeholder="Client ID" value="' + esc(c.client_id || "") + '"' + (own ? "" : " disabled") + '>' +
+    '<input id="ss" type="password" placeholder="' + (q.data.configured ? "Client secret (leave empty to keep)" : "Client secret") + '"' + (own ? "" : " disabled") + '>' +
+    '<input id="sd" placeholder="Allowed email domains, comma separated (optional)" value="' + esc((c.email_domains || []).join(", ")) + '"' + (own ? "" : " disabled") + '>' +
+    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="sr"' + (c.required ? " checked" : "") + (own ? "" : " disabled") + '> Require single sign-on for everyone except owners</label></div>' +
+    '<p class="note">Redirect address to register with your provider: <code>' + esc(q.data.redirect_uri) + '</code><br>Sign-in link for your team: <code>' + esc(q.data.sign_in_url) + "</code></p>" +
+    (own ? '<div class="bar"><button class="primary" id="ssave">Save</button>' + (q.data.configured ? '<button class="danger" id="soff">Turn off</button>' : "") + "</div>" : '<p class="note">Only an owner can change these.</p>');
+  $("body").appendChild(box);
+  if (!own) return;
+  $("ssave").onclick = async () => {
+    const r = await call("PUT", O("/sso"), { issuer: $("si").value.trim(), client_id: $("sc").value.trim(), client_secret: $("ss").value || undefined, email_domains: $("sd").value.split(",").map((x) => x.trim()).filter(Boolean), required: $("sr").checked });
+    toast(r.status === 200 ? "Saved" : r.data.message || "Couldn't save.");
+  };
+  if ($("soff")) $("soff").onclick = async () => { await call("DELETE", O("/sso")); toast("Single sign-on is off"); showSettings(); };
 }
 
 // ---------------------------------------------------------------- dialog

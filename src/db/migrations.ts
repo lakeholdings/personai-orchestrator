@@ -545,4 +545,29 @@ create table webhook_deliveries (
 create index webhook_deliveries_due on webhook_deliveries(next_attempt_at) where status = 'pending';
 `,
   },
+  {
+    id: "015_org_sso",
+    sql: `
+-- Single sign-on (OpenID Connect) per organization. The client secret is kept to talk to the
+-- identity provider. Members sign in with the provider and must still be active members.
+create table org_sso (
+  org_id text primary key references orgs(id) on delete cascade,
+  issuer text not null,
+  client_id text not null,
+  client_secret text not null,
+  email_domains text[] not null default '{}',
+  required boolean not null default false,
+  updated_by text not null,
+  updated_at timestamptz not null default now()
+);
+-- Sign-ins in flight: one use, 10 minutes.
+create table sso_states (
+  state_sha256 text primary key,
+  org_id text not null references orgs(id) on delete cascade,
+  nonce text not null,
+  code_verifier text not null,
+  expires_at timestamptz not null
+);
+`,
+  },
 ];
