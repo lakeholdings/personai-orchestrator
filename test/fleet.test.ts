@@ -239,3 +239,116 @@ describe("fleet console page (F10)", () => {
     expect(await r.text()).toContain("Fleet console");
   });
 });
+
+describe("unattended mode for fleet PCs (F11, server side)", () => {
+  it("tells enrolled PCs they're unattended by default, and follows the org setting", async () => {
+    const t = await json(h, "POST", `/v1/orgs/${acme}/enrollment-tokens`, { label: "f11" }, alice);
+    await h.db.query("update entitlements set computers_allowed = 100 where account_id = $1", [acme]);
+    const pc = await enroll(t.body.token, "m-unattended-1", "KIOSK-1");
+    const st = await json(h, "GET", "/v1/device/state", undefined, pc.body.device_token);
+    expect(st.body.org).toEqual({ id: acme, name: "Acme", unattended: true, approvals_to: "account_holder" });
+    expect((await json(h, "PATCH", `/v1/orgs/${acme}`, { settings: { unattended: false } }, alice)).status).toBe(200);
+    expect((await json(h, "GET", "/v1/device/state", undefined, pc.body.device_token)).body.org.unattended).toBe(false);
+    await json(h, "PATCH", `/v1/orgs/${acme}`, { settings: { unattended: true } }, alice);
+    // A personal PC gets no org block.
+    const personal = await seedAccount(h, "acct_dave", 1);
+    const { linkComputer } = await import("./helpers.js");
+    const { deviceToken } = await linkComputer(h, personal);
+    expect((await json(h, "GET", "/v1/device/state", undefined, deviceToken)).body.org).toBeUndefined();
+  });
+});
+
+describe("audit export (F13)", () => {
+  it("exports one tenant's actions, actors and outcomes, and nothing of other tenants", async () => {
+    const [d] = (await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, alice)).body.devices;
+    await h.db.query(`insert into activity (device_id, at, key_id, client, tool, outcome, reason) values ($1, now(), null, 'Claude', 'pai_click', 'refused', 'blocked_app')`, [d.id]);
+    const a = await json(h, "GET", `/v1/orgs/${acme}/audit`, undefined, alice);
+    expect(a.status).toBe(200);
+    const types = new Set(a.body.rows.map((r: any) => `${r.source}:${r.type}`));
+    for (const t of ["org:device.enrolled", "org:key.created", "org:key.revoked", "org:member.added", "org:member.removed", "org:enrollment_token.created", "server:tool_call", "pc:tool_call"]) {
+      expect(types.has(t), t).toBe(true);
+    }
+    const added = a.body.rows.find((r: any) => r.type === "member.added");
+    expect(added.actor_name).toBe("acct_alice@example.com");
+    const pcRow = a.body.rows.find((r: any) => r.source === "pc");
+    expect(pcRow).toMatchObject({ tool: "pai_click", outcome: "refused", reason: "blocked_app", device_id: d.id });
+    // Globex's audit holds none of Acme's devices, and Globex can't read Acme's.
+    const g = await json(h, "GET", `/v1/orgs/${globex}/audit`, undefined, carol);
+    expect(g.body.rows.every((r: any) => !r.device_id || !String(r.device_id).length || r.device_id !== d.id)).toBe(true);
+    expect(g.body.rows.some((r: any) => r.source === "pc")).toBe(false);
+    expect((await json(h, "GET", `/v1/orgs/${acme}/audit`, undefined, carol)).status).toBe(404);
+    const csv = await fetch(`${h.base}/v1/orgs/${acme}/audit?format=csv`, { headers: { authorization: `Bearer ${alice}` } });
+    expect(csv.headers.get("content-type")).toContain("text/csv");
+    const text = await csv.text();
+    expect(text.split("\n")[0]).toBe("at,source,type,actor,actor_name,device_id,device_name,tool,outcome,reason,client,detail");
+    expect(text).toContain("blocked_app");
+  });
+});
+
+describe("event webhooks (F14)", () => {
+  it("delivers signed events to the right tenant and retries a failure with the same event id", async () => {
+    const { createServer } = await import("node:http");
+    const { createHmac } = await import("node:crypto");
+    const got: { id: string; type: string; sig: string; body: string }[] = [];
+    let failNext = 1;
+    const srv = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        got.push({ id: String(req.headers["x-pai-event-id"]), type: String(req.headers["x-pai-event-type"]), sig: String(req.headers["x-pai-signature"]), body });
+        if (failNext-- > 0) { res.statusCode = 500; res.end(); return; }
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const url = `http://127.0.0.1:${(srv.address() as any).port}/hook`;
+    try {
+      // Webhooks need https on real servers; the harness isn't a test server, so allow http here.
+      (h.config as any).TEST_MODE = true;
+      const w = await json(h, "POST", `/v1/orgs/${acme}/webhooks`, { url, events: ["key.created"] }, alice);
+      expect(w.status).toBe(200);
+      expect(w.body.secret).toMatch(/^whsec_/);
+      const gw = await json(h, "POST", `/v1/orgs/${globex}/webhooks`, { url: url + "?globex", events: [] }, carol);
+      expect(gw.status).toBe(200);
+
+      const { WebhookWorker } = await import("../src/store/orgEvents.js");
+      const worker = new WebhookWorker({ db: h.db, log: (h.app as any).log, config: h.config });
+
+      const test = await json(h, "POST", `/v1/orgs/${acme}/webhooks/${w.body.id}/test`, undefined, alice);
+      await worker.tick();
+      expect(got).toHaveLength(1);
+      expect(got[0]!.id).toBe(test.body.event_id);
+      // First attempt failed (500): retry later with the same event id.
+      const dl = await json(h, "GET", `/v1/orgs/${acme}/webhooks/${w.body.id}/deliveries`, undefined, alice);
+      expect(dl.body.deliveries[0]).toMatchObject({ status: "pending", attempts: 1, last_status: 500 });
+      await json(h, "POST", `/v1/orgs/${acme}/webhooks/${w.body.id}/deliveries/${dl.body.deliveries[0].id}/retry`, undefined, alice);
+      await worker.tick();
+      expect(got).toHaveLength(2);
+      expect(got[1]!.id).toBe(got[0]!.id);
+      const [, t, v1] = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(got[1]!.sig)!;
+      expect(createHmac("sha256", w.body.secret).update(`${t}.${got[1]!.body}`).digest("hex")).toBe(v1);
+      expect(JSON.parse(got[1]!.body)).toMatchObject({ id: got[0]!.id, type: "webhook.test", org_id: acme });
+      expect((await json(h, "GET", `/v1/orgs/${acme}/webhooks/${w.body.id}/deliveries`, undefined, alice)).body.deliveries[0].status).toBe("delivered");
+
+      // A real event reaches Acme's endpoint only; Globex's endpoint hears nothing about Acme.
+      const [d] = (await json(h, "GET", `/v1/orgs/${acme}/devices`, undefined, alice)).body.devices;
+      await json(h, "POST", `/v1/orgs/${acme}/keys/bulk`, { device_ids: [d.id], name: "hooked" }, alice);
+      await worker.tick();
+      const keyEvents = got.filter((g) => g.type === "key.created");
+      expect(keyEvents).toHaveLength(1);
+      expect(JSON.parse(keyEvents[0]!.body).org_id).toBe(acme);
+      expect(got.some((g) => JSON.parse(g.body).org_id === globex)).toBe(false);
+      // Globex can't see or test Acme's webhook.
+      expect((await json(h, "POST", `/v1/orgs/${globex}/webhooks/${w.body.id}/test`, undefined, carol)).status).toBe(404);
+    } finally {
+      (h.config as any).TEST_MODE = false;
+      srv.close();
+    }
+  });
+
+  it("refuses private and plain-http addresses on real servers", async () => {
+    expect((await json(h, "POST", `/v1/orgs/${acme}/webhooks`, { url: "http://example.com/x" }, alice)).body.error).toBe("bad_url");
+    expect((await json(h, "POST", `/v1/orgs/${acme}/webhooks`, { url: "https://127.0.0.1/x" }, alice)).body.error).toBe("bad_url");
+    expect((await json(h, "POST", `/v1/orgs/${acme}/webhooks`, { url: "https://10.1.2.3/x" }, alice)).body.error).toBe("bad_url");
+  });
+});

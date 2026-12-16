@@ -1,4 +1,5 @@
 import { Redis } from "ioredis";
+import { WebhookWorker } from "./store/orgEvents.js";
 import pino from "pino";
 import { loadConfig } from "./config.js";
 import { migrate, openDb } from "./db/pool.js";
@@ -55,6 +56,8 @@ const hub = new RelayHub(db, bus, config.INSTANCE_ID, log, {
 const { app, talk } = await buildApp({ config, db, hub, meter, limiter, replit }, { logger: log });
 await hub.start();
 meter.start();
+const webhooks = new WebhookWorker({ db, log, config });
+webhooks.start();
 await app.listen({ port: config.PORT, host: config.HOST });
 log.info({ instance: config.INSTANCE_ID }, "orchestrator listening");
 
@@ -65,6 +68,7 @@ async function shutdown(signal: string) {
   stopping = true;
   log.info({ signal }, "shutting down");
   const force = setTimeout(() => process.exit(1), 25_000).unref();
+  webhooks.stop();
   await talk.stopAll("server_restart").catch(() => {});
   await app.close().catch(() => {});
   await hub.stop();

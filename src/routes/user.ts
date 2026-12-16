@@ -11,6 +11,7 @@ import { decideLink, deviceById, devicesForAccount, findLinkByCode, renameDevice
 import { createKey, keysForAccount, revokeKey } from "../store/keys.js";
 import { checkUserToken, type UserAuth } from "../store/userTokens.js";
 import { afterKeyRevoked } from "./device.js";
+import { orgEvent } from "../store/orgEvents.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -98,6 +99,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       const d = await ownDevice(req, req.params.id);
       if (!d) return reply.code(404).send({ error: "not_found" });
       await unlinkDevice(ctx.db, d.id);
+      await orgEvent(ctx, d.account_id, "device.removed", { actor: req.user!.person_id, device_id: d.id });
       for (const sid of await ctx.hub.sessionsForDevice(d.id)) await ctx.hub.endSession(sid, "computer_unlinked", { tellDevice: true });
       await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
       return { ok: true };
@@ -116,6 +118,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
         expires_at: b.data.expires_at ?? null, allowed_clients: b.data.allowed_clients,
       });
       await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
+      await orgEvent(ctx, d.account_id, "key.created", { actor: req.user!.person_id, device_id: d.id, data: { key_id: record.id, name: record.name, scopes: record.scopes } });
       return { key, record, mcp_url: ctx.config.MCP_PUBLIC_URL };
     });
 
@@ -123,6 +126,7 @@ export async function userRoutes(app: FastifyInstance, ctx: Ctx) {
       const k = await revokeKey(ctx.db, req.params.id, { account_id: req.user!.account_id });
       if (!k) return reply.code(404).send({ error: "not_found" });
       await afterKeyRevoked(ctx, k.id, k.device_id);
+      await orgEvent(ctx, req.user!.account_id, "key.revoked", { actor: req.user!.person_id, device_id: k.device_id, data: { key_id: k.id } });
       return k;
     });
 

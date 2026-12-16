@@ -23,6 +23,9 @@ import { checkUserToken, mintOrgToken, type OrgRole } from "../store/userTokens.
 import { afterKeyRevoked } from "./device.js";
 import { newId } from "../util/crypto.js";
 import { fleetUsage } from "../store/fleetUsage.js";
+import { ORG_EVENT_TYPES, checkWebhookUrl, orgEvent, testWebhook } from "../store/orgEvents.js";
+import { randomString } from "../util/crypto.js";
+import { auditRows, auditCsv } from "../store/audit.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -36,6 +39,14 @@ const Role = z.enum(["owner", "admin", "member"]);
 const MAX_BULK = 1000;
 
 const NewOrg = z.object({ name: z.string().trim().min(1).max(100) });
+const OrgPatch = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  settings: z.object({ unattended: z.boolean().optional() }).optional(),
+});
+const NewWebhook = z.object({
+  url: z.string().trim().max(2000),
+  events: z.array(z.enum(ORG_EVENT_TYPES)).max(ORG_EVENT_TYPES.length).default([]),
+});
 const AddMember = z.object({
   email: z.string().trim().email().max(320).optional(),
   account_id: z.string().min(1).max(100).optional(),
@@ -116,15 +127,21 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
         for (const d of devices) if (await ctx.hub.isOnline(d.id)) online++;
         return {
           org: wireOrg(req.org!), role: req.orgRole,
+          settings: { unattended: req.org!.settings.unattended !== false },
           subscription: await subscriptionFor(ctx.db, req.org!.id),
           computers: { enrolled: devices.length, online },
         };
       });
 
       o.patch<{ Params: { org: string } }>("/v1/orgs/:org", { preHandler: admin }, async (req, reply) => {
-        const b = NewOrg.safeParse(req.body);
+        const b = OrgPatch.safeParse(req.body);
         if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
-        await renameOrg(ctx.db, req.org!.id, b.data.name);
+        if (b.data.name) await renameOrg(ctx.db, req.org!.id, b.data.name);
+        if (b.data.settings) {
+          await ctx.db.query("update orgs set settings = settings || $2::jsonb where id = $1", [req.org!.id, JSON.stringify(b.data.settings)]);
+          // Every PC re-reads its state (unattended on or off).
+          for (const d of await devicesForAccount(ctx.db, req.org!.id)) await ctx.hub.sendToDevice(d.id, { type: "state_changed" });
+        }
         return { ok: true };
       });
 
@@ -158,6 +175,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
         }
         if (current && RANK[current] > RANK[req.orgRole!]) return reply.code(403).send({ error: "forbidden" });
         await setMember(ctx.db, req.org!.id, person.id, b.data.role, req.user!.person_id);
+        await orgEvent(ctx, req.org!.id, current ? "member.role_changed" : "member.added", { actor: req.user!.person_id, data: { account_id: person.id, role: b.data.role, previous_role: current } });
         return { ok: true, account_id: person.id, role: b.data.role };
       });
 
@@ -173,6 +191,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
           return reply.code(409).send({ error: "last_owner", message: "An organization needs at least one owner. Add another owner first." });
         }
         await removeMember(ctx.db, req.org!.id, req.params.account);
+        await orgEvent(ctx, req.org!.id, "member.removed", { actor: req.user!.person_id, data: { account_id: req.params.account, role: target } });
         return { ok: true };
       });
 
@@ -189,6 +208,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
           org_id: req.org!.id, label: b.data.label, max_uses: b.data.max_uses ?? null,
           expires_at: new Date(Date.now() + hours * 3600_000), created_by: req.user!.person_id,
         });
+        await orgEvent(ctx, req.org!.id, "enrollment_token.created", { actor: req.user!.person_id, data: { token_id: record.id, label: record.label, expires_at: record.expires_at, max_uses: record.max_uses } });
         const api = ctx.config.PUBLIC_API_URL;
         return {
           token, record, api_url: api,
@@ -202,6 +222,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
       o.delete<{ Params: { org: string; id: string } }>("/v1/orgs/:org/enrollment-tokens/:id", { preHandler: admin }, async (req, reply) => {
         const t = await revokeEnrollToken(ctx.db, req.org!.id, req.params.id);
         if (!t) return reply.code(404).send({ error: "not_found" });
+        await orgEvent(ctx, req.org!.id, "enrollment_token.revoked", { actor: req.user!.person_id, data: { token_id: t.id, label: t.label } });
         return toWireEnrollToken(t);
       });
 
@@ -266,6 +287,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
               expires_at: b.data.expires_at ?? null, allowed_clients: b.data.allowed_clients,
             });
             await ctx.hub.sendToDevice(id, { type: "state_changed" });
+            await orgEvent(ctx, req.org!.id, "key.created", { actor: req.user!.person_id, device_id: id, data: { key_id: record.id, name: record.name, scopes: record.scopes, batch } });
             results.push({ device_id: id, ok: true, key, record });
           } catch (e) {
             req.log.warn({ err: e, device_id: id }, "bulk key failed");
@@ -291,7 +313,11 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
            returning k.id, k.device_id, t.was_revoked`,
           [req.org!.id, b.data.key_ids, b.data.device_ids, b.data.name || null],
         );
-        for (const k of r.rows) if (!k.was_revoked) await afterKeyRevoked(ctx, k.id, k.device_id);
+        for (const k of r.rows) {
+          if (k.was_revoked) continue;
+          await afterKeyRevoked(ctx, k.id, k.device_id);
+          await orgEvent(ctx, req.org!.id, "key.revoked", { actor: req.user!.person_id, device_id: k.device_id, data: { key_id: k.id } });
+        }
         const found = new Set(r.rows.map((k) => k.id));
         const devicesHit = new Set(r.rows.map((k) => k.device_id));
         const mine = new Set((await devicesForAccount(ctx.db, req.org!.id)).map((d) => d.id));
@@ -321,6 +347,7 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
           await unlinkDevice(ctx.db, id);
           for (const sid of await ctx.hub.sessionsForDevice(id)) await ctx.hub.endSession(sid, "computer_unlinked", { tellDevice: true });
           await ctx.hub.sendToDevice(id, { type: "state_changed" });
+          await orgEvent(ctx, req.org!.id, "device.removed", { actor: req.user!.person_id, device_id: id });
           results.push({ device_id: id, ok: true });
         }
         return { results };
@@ -333,6 +360,85 @@ export async function orgRoutes(app: FastifyInstance, ctx: Ctx) {
         if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) return reply.code(400).send({ error: "bad_request", message: "from and to must be dates, from before to" });
         await ctx.meter.flush();
         return await fleetUsage(ctx.db, req.org!.id, from, to);
+      });
+
+      // ---- audit export (this tenant only; names and outcomes, never content)
+      o.get<{ Params: { org: string }; Querystring: { from?: string; to?: string; format?: string } }>("/v1/orgs/:org/audit", { preHandler: admin }, async (req, reply) => {
+        const from = req.query.from ? new Date(req.query.from) : new Date(Date.now() - 30 * 86400_000);
+        const to = req.query.to ? new Date(req.query.to) : new Date();
+        if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) return reply.code(400).send({ error: "bad_request", message: "from and to must be dates, from before to" });
+        if (to.getTime() - from.getTime() > 366 * 86400_000) return reply.code(400).send({ error: "bad_request", message: "Export at most a year at a time." });
+        await ctx.meter.flush();
+        const rows = await auditRows(ctx.db, req.org!.id, from, to);
+        if (req.query.format === "csv") {
+          const name = `person-ai-audit-${req.org!.id}-${from.toISOString().slice(0, 10)}-${to.toISOString().slice(0, 10)}.csv`;
+          return reply.header("content-type", "text/csv; charset=utf-8").header("content-disposition", `attachment; filename="${name}"`).send(auditCsv(rows));
+        }
+        return { org_id: req.org!.id, from: from.toISOString(), to: to.toISOString(), count: rows.length, rows };
+      });
+
+      // ---- webhooks
+      o.get<{ Params: { org: string } }>("/v1/orgs/:org/webhooks", { preHandler: admin }, async (req) => {
+        const r = await ctx.db.query<{ id: string; url: string; events: string[]; created_at: Date; disabled_at: Date | null; delivered: string; failed: string; pending: string }>(
+          `select w.id, w.url, w.events, w.created_at, w.disabled_at,
+                  count(d.*) filter (where d.status = 'delivered') as delivered,
+                  count(d.*) filter (where d.status = 'failed') as failed,
+                  count(d.*) filter (where d.status = 'pending') as pending
+             from org_webhooks w left join webhook_deliveries d on d.webhook_id = w.id
+            where w.org_id = $1 and w.disabled_at is null group by w.id order by w.created_at`,
+          [req.org!.id],
+        );
+        return { event_types: ORG_EVENT_TYPES, webhooks: r.rows.map((w) => ({ ...w, delivered: Number(w.delivered), failed: Number(w.failed), pending: Number(w.pending) })) };
+      });
+
+      o.post<{ Params: { org: string } }>("/v1/orgs/:org/webhooks", { preHandler: admin }, async (req, reply) => {
+        const b = NewWebhook.safeParse(req.body);
+        if (!b.success) return reply.code(400).send({ error: "bad_request", message: b.error.issues[0]?.message });
+        const bad = await checkWebhookUrl(b.data.url, ctx.config.TEST_MODE);
+        if (bad) return reply.code(400).send({ error: "bad_url", message: bad });
+        const n = await ctx.db.query<{ n: string }>("select count(*) as n from org_webhooks where org_id = $1 and disabled_at is null", [req.org!.id]);
+        if (Number(n.rows[0]?.n ?? 0) >= 10) return reply.code(409).send({ error: "too_many", message: "An organization can have 10 webhooks." });
+        const id = newId("whk", 12);
+        const secret = `whsec_${randomString(40)}`;
+        await ctx.db.query(
+          "insert into org_webhooks (id, org_id, url, secret, events, created_by) values ($1,$2,$3,$4,$5,$6)",
+          [id, req.org!.id, b.data.url, secret, b.data.events, req.user!.person_id],
+        );
+        return { id, url: b.data.url, events: b.data.events, secret };
+      });
+
+      o.delete<{ Params: { org: string; id: string } }>("/v1/orgs/:org/webhooks/:id", { preHandler: admin }, async (req, reply) => {
+        const r = await ctx.db.query("update org_webhooks set disabled_at = now() where id = $1 and org_id = $2 and disabled_at is null", [req.params.id, req.org!.id]);
+        if (!r.rowCount) return reply.code(404).send({ error: "not_found" });
+        return { ok: true };
+      });
+
+      o.post<{ Params: { org: string; id: string } }>("/v1/orgs/:org/webhooks/:id/test", { preHandler: admin }, async (req, reply) => {
+        const w = await ctx.db.query("select 1 from org_webhooks where id = $1 and org_id = $2 and disabled_at is null", [req.params.id, req.org!.id]);
+        if (!w.rowCount) return reply.code(404).send({ error: "not_found" });
+        return { event_id: await testWebhook(ctx.db, req.org!.id, req.params.id, req.user!.person_id) };
+      });
+
+      o.get<{ Params: { org: string; id: string } }>("/v1/orgs/:org/webhooks/:id/deliveries", { preHandler: admin }, async (req, reply) => {
+        const w = await ctx.db.query("select 1 from org_webhooks where id = $1 and org_id = $2", [req.params.id, req.org!.id]);
+        if (!w.rowCount) return reply.code(404).send({ error: "not_found" });
+        const r = await ctx.db.query(
+          `select id, event_id, type, status, attempts, last_status, last_error, created_at, next_attempt_at, delivered_at
+             from webhook_deliveries where webhook_id = $1 order by id desc limit 100`,
+          [req.params.id],
+        );
+        return { deliveries: r.rows };
+      });
+
+      /** Sends a failed delivery again now, with the same event id. */
+      o.post<{ Params: { org: string; id: string; delivery: string } }>("/v1/orgs/:org/webhooks/:id/deliveries/:delivery/retry", { preHandler: admin }, async (req, reply) => {
+        const r = await ctx.db.query(
+          `update webhook_deliveries d set status = 'pending', next_attempt_at = now()
+             from org_webhooks w where d.id = $1::bigint and d.webhook_id = $2 and w.id = d.webhook_id and w.org_id = $3 and d.status <> 'delivered'`,
+          [req.params.delivery.replace(/\D/g, "") || "0", req.params.id, req.org!.id],
+        );
+        if (!r.rowCount) return reply.code(404).send({ error: "not_found" });
+        return { ok: true };
       });
 
       o.delete<{ Params: { org: string } }>("/v1/orgs/:org", { preHandler: owner }, async (req, reply) => {

@@ -9,6 +9,7 @@
  * - If a model provider fails, the role moves to the next provider in the router's list.
  */
 import type { Ctx } from "../context.js";
+import { orgEvent } from "../store/orgEvents.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
@@ -292,6 +293,9 @@ export class TaskRun {
     }
     await updateTask(this.ctx.db, this.task.id, { status, error, summary: summary.trim(), steps: this.steps, finished: status !== "waiting_for_you" });
     await this.event("finished", { status, credits: Math.round(this.spent * 100) / 100 });
+    if (status !== "waiting_for_you") {
+      void orgEvent(this.ctx, this.task.account_id, "task.finished", { device_id: this.task.device_id, data: { task_id: this.task.id, status, steps: this.steps, credits: Math.round(this.spent * 100) / 100 } });
+    }
   }
 
   /** The actor loop. Returns the actor's summary once the checker agrees it's done. */

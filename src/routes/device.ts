@@ -13,6 +13,7 @@ import { appBlockFor } from "./releases.js";
 import { diag } from "../diag.js";
 import { z } from "zod";
 import { enrollDevice, getOrg } from "../store/orgs.js";
+import { orgEvent } from "../store/orgEvents.js";
 
 const EnrollRequest = LinkStartRequest.extend({
   enrollment_token: z.string().min(10).max(200),
@@ -98,6 +99,7 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
         .sendEvents([{ id: `evt_enroll_${r.device_id}`, type: "device_linked", account_id: r.org_id, at: new Date().toISOString(), data: { device_id: r.device_id, device_name: r.device_name, enrolled: true } }])
         .catch(() => {});
     }
+    if (!r.reused) void orgEvent(ctx, r.org_id, "device.enrolled", { actor: "enrollment", device_id: r.device_id, data: { device_name: r.device_name, machine_id: body.data.machine_id ?? null } });
     // Any earlier copy of this PC's connection used the old token: drop it so the new one takes over.
     if (r.reused) await ctx.hub.sendToDevice(r.device_id, { type: "state_changed" });
     return {
@@ -133,6 +135,11 @@ export async function deviceRoutes(app: FastifyInstance, ctx: Ctx) {
       app: await appBlockFor(ctx, d.id),
       notifications: await notificationsFor(ctx.db, d.account_id, d.id),
     };
+    const org = await getOrg(ctx.db, d.account_id);
+    if (org) {
+      // Fleet PCs work unattended by default: approvals go to the organization's owners and admins.
+      state.org = { id: org.id, name: org.name, unattended: org.settings.unattended !== false, approvals_to: "account_holder" };
+    }
     return state;
   });
 

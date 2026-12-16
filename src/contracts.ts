@@ -80,6 +80,11 @@ export interface DeviceState {
     required: boolean;
   };
   notifications: ServerNotification[];
+  /**
+   * Only for a PC enrolled in an organization (enterprise fleet). unattended = no one is expected at
+   * the PC: don't wait for a local person, send "are you sure?" approvals to the account holder.
+   */
+  org?: { id: string; name: string; unattended: boolean; approvals_to: "account_holder" };
 }
 
 export interface ClientInfo {

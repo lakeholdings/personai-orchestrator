@@ -469,4 +469,51 @@ create unique index devices_account_machine on devices(account_id, machine_id)
   where unlinked_at is null and machine_id is not null;
 `,
   },
+  {
+    id: "013_org_audit_webhooks",
+    sql: `
+-- What people and the system did to an organization (members, keys, enrollment, approvals, tasks).
+-- Names and outcomes only: never prompts, typed text, commands or pictures.
+create table org_audit (
+  id bigserial primary key,
+  org_id text not null references orgs(id) on delete cascade,
+  at timestamptz not null default now(),
+  event_id text not null unique,
+  type text not null,
+  actor text,                    -- a person's account id, a key id, "system"
+  device_id text,
+  data jsonb not null default '{}'::jsonb
+);
+create index org_audit_org_at on org_audit(org_id, at);
+-- Webhook endpoints an organization registered. The signing secret has to be kept to sign with.
+create table org_webhooks (
+  id text primary key,
+  org_id text not null references orgs(id) on delete cascade,
+  url text not null,
+  secret text not null,
+  events text[] not null default '{}',   -- empty = every event
+  created_by text not null,
+  created_at timestamptz not null default now(),
+  disabled_at timestamptz
+);
+create index org_webhooks_org on org_webhooks(org_id);
+-- One row per event per endpoint. Retries reuse the same event id so receivers can drop duplicates.
+create table webhook_deliveries (
+  id bigserial primary key,
+  webhook_id text not null references org_webhooks(id) on delete cascade,
+  event_id text not null,
+  type text not null,
+  body text not null,
+  attempts int not null default 0,
+  status text not null default 'pending' check (status in ('pending','delivered','failed')),
+  next_attempt_at timestamptz not null default now(),
+  last_status int,
+  last_error text,
+  created_at timestamptz not null default now(),
+  delivered_at timestamptz,
+  unique (webhook_id, event_id)
+);
+create index webhook_deliveries_due on webhook_deliveries(next_attempt_at) where status = 'pending';
+`,
+  },
 ];

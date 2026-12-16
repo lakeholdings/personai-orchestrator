@@ -95,12 +95,13 @@ function render() {
     $("app").innerHTML = shell('<div class="empty"><h2>No organization yet</h2><p>Create one to enroll your company\'s PCs, add your team and manage keys in bulk.</p><button class="primary" id="neworg2">Create an organization</button></div>');
     $("neworg2").onclick = newOrg;
   } else {
-    const tabs = [["computers", "Computers"], ["enroll", "Enroll PCs"], ["members", "Members"], ["usage", "Usage"]].filter(([k]) => admin() || k !== "enroll");
+    const tabs = [["computers", "Computers"], ["approvals", "Approvals"], ["enroll", "Enroll PCs"], ["members", "Members"], ["usage", "Usage"], ["audit", "Audit"], ["webhooks", "Webhooks"], ["settings", "Settings"]]
+      .filter(([k]) => admin() || ["computers", "members", "usage"].includes(k));
     $("app").innerHTML = shell('<div class="stats" id="stats"></div><nav class="tabs">' + tabs.map(([k, n]) => '<button data-tab="' + k + '" class="' + (S.tab === k ? "on" : "") + '">' + n + "</button>").join("") + '</nav><section id="body"></section>');
     document.querySelectorAll("nav.tabs button").forEach((b) => (b.onclick = () => { S.tab = b.dataset.tab; render(); }));
     $("orgsel").onchange = (e) => { const o = S.orgs.find((x) => x.id === e.target.value); S.org = o.id; S.role = o.role; S.sel.clear(); localStorage.setItem("pai_org", o.id); render(); };
     loadStats();
-    ({ computers: showComputers, enroll: showEnroll, members: showMembers, usage: showUsage })[S.tab]();
+    ({ computers: showComputers, approvals: showApprovals, enroll: showEnroll, members: showMembers, usage: showUsage, audit: showAudit, webhooks: showWebhooks, settings: showSettings })[S.tab]();
   }
   $("neworg").onclick = newOrg;
 }
@@ -261,6 +262,84 @@ async function showUsage() {
     (u.devices.length ? u.devices.map((d) => "<tr><td>" + esc(d.name || d.device_id || "(no PC)") + '</td><td class="num">' + d.mcp_calls + '</td><td class="num">' + d.agent_tasks + '</td><td class="num">' + d.agent_credits + '</td><td class="num">' + d.talk_minutes + '</td><td class="num">' + d.talk_credits + "</td></tr>").join("") : '<tr><td colspan="6" class="mute">No usage in the last 30 days.</td></tr>') +
     "</tbody></table>" +
     '<p class="note">Last 30 days, this organization only. Credits ' + (u.reconciled ? "match" : "<b>do not match</b>") + " the credit ledger (" + u.ledger.model_use_credits + " credits of model use). Balance: " + Math.round(u.ledger.balance) + " credits.</p>";
+}
+
+// ---------------------------------------------------------------- approvals (as the organization)
+async function orgToken() {
+  if (S.otok && S.otok.org === S.org && S.otok.until > Date.now()) return S.otok.token;
+  const r = await call("POST", O("/session"));
+  S.otok = { org: S.org, token: r.data.token, until: Date.now() + 10 * 60000 };
+  return S.otok.token;
+}
+async function asOrg(method, path, body) {
+  const t = await orgToken();
+  const r = await fetch(path, { method, headers: { authorization: "Bearer " + t, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  return { status: r.status, data: await r.json().catch(() => ({})) };
+}
+async function showApprovals() {
+  const r = await asOrg("GET", "/v1/approvals");
+  const list = r.data.approvals || [];
+  $("body").innerHTML = '<p class="note">"Are you sure?" requests from the fleet\'s PCs. With no one at the PC, they come here and to the owners\' and admins\' phones. Unanswered requests expire and never run.</p>' +
+    (list.length ? list.map((a) => '<div class="stat" style="margin-bottom:10px"><b style="font-size:17px">' + esc(a.title) + '</b><span>' + esc(a.device_name) + " · " + esc(a.client) + " · " + esc(a.kind) + "</span>" +
+      (a.image ? '<img style="display:block;max-width:100%;margin:10px 0;border-radius:10px" src="data:' + esc(a.image.mime) + ";base64," + a.image.base64 + '">' : "") +
+      '<div class="bar" style="margin-top:10px"><button class="primary" data-ap="' + esc(a.id) + '" data-d="approve">Approve</button><button class="danger" data-ap="' + esc(a.id) + '" data-d="deny">Deny</button></div></div>').join("")
+      : '<div class="empty">Nothing waiting for approval.</div>');
+  document.querySelectorAll("[data-ap]").forEach((b) => (b.onclick = async () => {
+    const r = await asOrg("POST", "/v1/approvals/" + encodeURIComponent(b.dataset.ap) + "/decide", { decision: b.dataset.d });
+    toast(r.status === 200 ? (b.dataset.d === "approve" ? "Approved" : "Denied") : r.data.message || "Couldn't record that.");
+    showApprovals();
+  }));
+}
+
+// ---------------------------------------------------------------- audit
+function showAudit() {
+  const today = new Date().toISOString().slice(0, 10), monthAgo = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  $("body").innerHTML = '<div class="bar"><label>From <input type="date" id="af" value="' + monthAgo + '"></label><label>To <input type="date" id="at" value="' + today + '"></label><button id="ago">Show</button><button class="primary" id="acsv">Download CSV</button></div><div id="arows"></div>' +
+    '<p class="note">This organization only. Every action, who did it (person or AI key) and how it ended. Never what was typed, said or seen; PCs in sensitive-work mode upload nothing.</p>';
+  const range = () => "?from=" + $("af").value + "T00:00:00Z&to=" + new Date(new Date($("at").value + "T00:00:00Z").getTime() + 86400000).toISOString();
+  $("ago").onclick = async () => {
+    const r = await call("GET", O("/audit") + range());
+    const rows = (r.data.rows || []).slice(-500).reverse();
+    $("arows").innerHTML = rows.length ? '<table><thead><tr><th>When</th><th>What</th><th>Who</th><th>PC</th><th>Result</th></tr></thead><tbody>' + rows.map((x) =>
+      "<tr><td>" + new Date(x.at).toLocaleString() + "</td><td>" + esc(x.tool || x.type) + ' <span class="pill">' + x.source + "</span></td><td>" + esc(x.actor_name || x.actor || "-") + (x.client ? ' <span class="note">' + esc(x.client) + "</span>" : "") +
+      "</td><td>" + esc(x.device_name || "") + "</td><td>" + esc(x.outcome || "") + (x.reason ? ' <span class="note">' + esc(x.reason) + "</span>" : "") + "</td></tr>").join("") + "</tbody></table>" +
+      (r.data.count > 500 ? '<p class="note">Showing the latest 500 of ' + r.data.count + ". Download the CSV for all.</p>" : "") : '<div class="empty">Nothing in that range.</div>';
+  };
+  $("acsv").onclick = async () => {
+    const t = auth.token;
+    const res = await fetch(O("/audit") + range() + "&format=csv", { headers: { authorization: "Bearer " + t } });
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a"); a.href = url; a.download = "person-ai-audit.csv"; a.click();
+  };
+  $("ago").onclick();
+}
+
+// ---------------------------------------------------------------- webhooks
+async function showWebhooks() {
+  const r = await call("GET", O("/webhooks"));
+  const hooks = r.data.webhooks || [], types = r.data.event_types || [];
+  $("body").innerHTML = '<div class="bar"><input id="wu" placeholder="https://example.com/person-ai-events" style="min-width:340px"><button class="primary" id="wadd">Add webhook</button></div>' +
+    (hooks.length ? '<table><thead><tr><th>Address</th><th>Events</th><th class="num">Delivered</th><th class="num">Failed</th><th></th></tr></thead><tbody>' + hooks.map((w) =>
+      "<tr><td>" + esc(w.url) + "</td><td>" + (w.events.length ? esc(w.events.join(", ")) : "all") + '</td><td class="num">' + w.delivered + '</td><td class="num">' + w.failed + "</td>" +
+      '<td><button data-wt="' + esc(w.id) + '">Send test</button> <button class="danger" data-wd="' + esc(w.id) + '">Delete</button></td></tr>').join("") + "</tbody></table>" : '<div class="empty">No webhooks yet.</div>') +
+    '<p class="note">Events: ' + esc(types.join(", ")) + ". Each is signed (X-PAI-Signature: t=..,v1=HMAC-SHA256 of \"t.body\") and retried for about a day with the same X-PAI-Event-Id, so you can drop duplicates.</p>";
+  $("wadd").onclick = async () => {
+    const r = await call("POST", O("/webhooks"), { url: $("wu").value.trim() });
+    if (r.status !== 200) return toast(r.data.message || "Couldn't add it.");
+    dialog("<h3>Webhook added</h3><p>Signing secret (shown once):</p><pre class=\"code\">" + esc(r.data.secret) + "</pre>", null);
+    showWebhooks();
+  };
+  document.querySelectorAll("[data-wt]").forEach((b) => (b.onclick = async () => { await call("POST", O("/webhooks/" + b.dataset.wt + "/test")); toast("Test event queued"); setTimeout(showWebhooks, 6000); }));
+  document.querySelectorAll("[data-wd]").forEach((b) => (b.onclick = async () => { await call("DELETE", O("/webhooks/" + b.dataset.wd)); toast("Deleted"); showWebhooks(); }));
+}
+
+// ---------------------------------------------------------------- settings
+async function showSettings() {
+  const r = await call("GET", O(""));
+  const on = r.data.settings ? r.data.settings.unattended : true;
+  $("body").innerHTML = '<div class="stat"><label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" id="un"' + (on ? " checked" : "") + '> Unattended mode</label>' +
+    '<span>On: the fleet\'s PCs work with no one at them. AI work doesn\'t wait for a local person, and "are you sure?" requests come to this organization\'s owners and admins. Denied or unanswered requests never run.</span></div>';
+  $("un").onchange = async (e) => { await call("PATCH", O(""), { settings: { unattended: e.target.checked } }); toast("Saved. PCs pick it up within seconds."); };
 }
 
 // ---------------------------------------------------------------- dialog
