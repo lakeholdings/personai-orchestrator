@@ -87,6 +87,10 @@ const Env = z.object({
   TALK_JOIN_WAIT_MS: z.coerce.number().int().min(0).default(5000),
   /** Gemini Live price per million tokens, for measuring cost per minute (not confirmed). */
   GEMINI_LIVE_PRICES_JSON: z.string().default('{"input":3,"output":12}'),
+  /** Learn which actor model does best per kind of task (keeps the configured order until there's evidence). */
+  ADAPTIVE_ROUTING: z.enum(["0", "1"]).default("1").transform((v) => v === "1"),
+  /** Finished tasks a model needs, per kind of task, before its record counts. */
+  ADAPTIVE_ROUTING_MIN_TASKS: z.coerce.number().int().min(5).default(20),
   // ---- Enterprise fleets (organizations)
   /** Computers a new organization may enroll until the website sets its entitlements (test servers: 100). */
   ORG_DEFAULT_COMPUTERS: z.coerce.number().int().min(0).optional(),

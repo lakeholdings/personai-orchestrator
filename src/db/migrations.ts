@@ -570,4 +570,16 @@ create table sso_states (
 );
 `,
   },
+  {
+    id: "016_task_routing",
+    sql: `
+-- What each hosted-agent task was and which model acted, so the router can learn which actor model
+-- does best per kind of task (adaptive routing). No prompt text here.
+alter table agent_tasks add column if not exists task_type text;
+alter table agent_tasks add column if not exists difficulty text;
+alter table agent_tasks add column if not exists actor_model text;
+alter table agent_tasks add column if not exists escalated boolean not null default false;
+create index if not exists agent_tasks_routing on agent_tasks(task_type, difficulty, created_at) where actor_model is not null;
+`,
+  },
 ];
