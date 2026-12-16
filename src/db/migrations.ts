@@ -378,4 +378,27 @@ create table device_memories (
 create index device_memories_device on device_memories(device_id, created_at);
 `,
   },
+  {
+    id: "010_sms",
+    sql: `
+-- SMS requests (Sendblue). A phone number belongs to one account once its owner confirms a code.
+create table sms_senders (
+  phone text primary key,                 -- E.164
+  account_id text not null references accounts(id) on delete cascade,
+  verified_at timestamptz,
+  code_sha256 text,
+  code_expires_at timestamptz,
+  attempts int not null default 0,
+  device_id text references devices(id) on delete set null,  -- the PC this phone's requests go to
+  pending_prompt text,                    -- a request waiting for the person to pick a PC
+  created_at timestamptz not null default now()
+);
+create index sms_senders_account on sms_senders(account_id);
+-- Inbound message ids already handled, so a webhook retry never starts a task twice.
+create table sms_inbound (
+  message_handle text primary key,
+  at timestamptz not null default now()
+);
+`,
+  },
 ];

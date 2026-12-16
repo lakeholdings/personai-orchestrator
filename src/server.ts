@@ -4,6 +4,9 @@ import { TalkService } from "./talk/service.js";
 import { talkRoutes } from "./routes/talk.js";
 import { profileRoutes } from "./routes/profile.js";
 import { remoteRoutes } from "./routes/remote.js";
+import { smsRoutes } from "./routes/sms.js";
+import { SmsService } from "./sms/service.js";
+import { SendblueSender, type SmsSender } from "./sms/sendblue.js";
 import type { Computer } from "./agent/computer.js";
 import cors from "@fastify/cors";
 import { CONTRACT_VERSION } from "./contracts.js";
@@ -25,8 +28,8 @@ import type { AgentService } from "./agent/runner.js";
 /** Builds the HTTP app. `ctx.log` is replaced by the app's own logger. */
 export async function buildApp(
   ctx: Omit<Ctx, "log">,
-  opts: { logger?: FastifyBaseLogger; agent?: (ctx: Ctx) => AgentService; talkComputer?: (accountId: string, deviceId: string) => Computer } = {},
-): Promise<{ app: FastifyInstance; ctx: Ctx; agent: AgentService; talk: TalkService }> {
+  opts: { logger?: FastifyBaseLogger; agent?: (ctx: Ctx) => AgentService; talkComputer?: (accountId: string, deviceId: string) => Computer; smsSender?: SmsSender } = {},
+): Promise<{ app: FastifyInstance; ctx: Ctx; agent: AgentService; talk: TalkService; sms: SmsService }> {
   // The logger (main.ts) redacts authorization headers and signatures: secrets never reach logs.
   // Test servers also accept the key inside the MCP address (/mcp/k/<key>) for AI apps that
   // can't send a header. The key moves into the Authorization header before anything else runs.
@@ -97,6 +100,8 @@ export async function buildApp(
   await app.register(async (a) => talkRoutes(a, full, talk));
   await app.register(async (a) => profileRoutes(a, full));
   await app.register(async (a) => remoteRoutes(a, full));
+  const sms = new SmsService(full, agent, opts.smsSender ?? new SendblueSender(full.config));
+  await app.register(async (a) => smsRoutes(a, full, sms));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
     const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
@@ -104,5 +109,5 @@ export async function buildApp(
     reply.code(status).send({ error: status >= 500 ? "internal" : "bad_request", message: status >= 500 ? "Something went wrong." : err.message });
   });
 
-  return { app, ctx: full, agent, talk };
+  return { app, ctx: full, agent, talk, sms };
 }
