@@ -469,4 +469,33 @@ create unique index devices_account_machine on devices(account_id, machine_id)
   where unlinked_at is null and machine_id is not null;
 `,
   },
+  {
+    id: "013_mcp_billing_phone",
+    sql: `
+-- Outside-AI tool calls per account per month (UTC), for 1,000 free then 1 credit per 10.
+create table mcp_action_counts (
+  account_id text not null references accounts(id) on delete cascade,
+  month text not null,                -- yyyymm
+  n int not null default 0,
+  primary key (account_id, month)
+);
+-- Phone verification the website asks for (welcome bonus). Only a hash of the code is kept.
+create table phone_verifications (
+  phone text not null,                -- E.164
+  account_id text not null references accounts(id) on delete cascade,
+  code_sha256 text,
+  expires_at timestamptz,
+  attempts int not null default 0,
+  verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  primary key (phone, account_id)
+);
+-- One welcome bonus per phone number, ever, whichever account asks.
+create table welcome_grants (
+  phone_sha256 text primary key,
+  account_id text not null,
+  at timestamptz not null default now()
+);
+`,
+  },
 ];

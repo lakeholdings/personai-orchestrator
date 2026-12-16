@@ -88,7 +88,8 @@ export async function buildApp(
   });
 
   await app.register(async (a) => deviceRoutes(a, full));
-  await app.register(async (a) => internalRoutes(a, full));
+  const smsSender = opts.smsSender ?? new SendblueSender(full.config);
+  await app.register(async (a) => internalRoutes(a, full, smsSender));
   await app.register(async (a) => userRoutes(a, full));
   await app.register(async (a) => relayRoutes(a, full));
   await app.register(async (a) => mcpRoutes(a, full));
@@ -109,7 +110,7 @@ export async function buildApp(
   await app.register(async (a) => remoteRoutes(a, full));
   await app.register(async (a) => orgRoutes(a, full));
   await app.register(async (a) => fleetPageRoutes(a, full));
-  const sms = new SmsService(full, agent, opts.smsSender ?? new SendblueSender(full.config));
+  const sms = new SmsService(full, agent, smsSender);
   await app.register(async (a) => smsRoutes(a, full, sms));
 
   app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {

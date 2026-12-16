@@ -19,7 +19,8 @@ const OrgBody = z.object({
   computers_allowed: z.number().int().min(0).max(1_000_000).default(1),
 });
 const MemberBody = z.object({ role: z.enum(["owner", "admin", "member"]) });
-import { CREDIT_REASONS, postCredits } from "../billing.js";
+import { CREDIT_REASONS, checkPhoneVerification, postCredits, startPhoneVerification } from "../billing.js";
+import type { SmsSender } from "../sms/sendblue.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -83,7 +84,7 @@ const UserTokenBody = z.object({
 
 const idOf = (req: FastifyRequest) => (req.params as { id: string }).id;
 
-export async function internalRoutes(app: FastifyInstance, ctx: Ctx) {
+export async function internalRoutes(app: FastifyInstance, ctx: Ctx, sms: SmsSender | null = null) {
   const secrets = splitSecrets(ctx.config.INTERNAL_SECRET_REPLIT_TO_ORCH);
 
   const signed = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -173,6 +174,25 @@ export async function internalRoutes(app: FastifyInstance, ctx: Ctx) {
         account_id: idOf(req), credit_id: b.data.credit_id, credits: b.data.amount_cents, reason: b.data.reason, at: b.data.at,
       });
       return { status: 200, body: { ok: true, applied, balance_cents: Math.floor(balance * 100) / 100 } };
+    }));
+
+    // Phone verification for the welcome bonus: the website collects the number, we text the code.
+    r.post<{ Params: { id: string } }>("/internal/v1/accounts/:id/phone/start", idempotent(async (req) => {
+      const b = z.object({ phone: z.string().min(5).max(30) }).safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      if (!(await getAccount(ctx.db, idOf(req)))) return { status: 404, body: { error: "unknown_account" } };
+      const s = await startPhoneVerification(ctx, idOf(req), b.data.phone, sms);
+      if (!s.ok) return { status: s.status, body: { error: s.error, message: s.message } };
+      return { status: 200, body: { ok: true, phone: s.phone, ...(s.test_code ? { test_code: s.test_code } : {}) } };
+    }));
+
+    r.post<{ Params: { id: string } }>("/internal/v1/accounts/:id/phone/verify", idempotent(async (req) => {
+      const b = z.object({ phone: z.string().min(5).max(30), code: z.string().min(4).max(10) }).safeParse(req.body);
+      if (!b.success) return { status: 400, body: { error: "bad_request", message: b.error.issues[0]?.message } };
+      if (!(await getAccount(ctx.db, idOf(req)))) return { status: 404, body: { error: "unknown_account" } };
+      const c = await checkPhoneVerification(ctx, idOf(req), b.data.phone, b.data.code);
+      if (!c.ok) return { status: c.status, body: { error: c.error, message: c.message } };
+      return { status: 200, body: { ok: true, phone: c.phone, welcome_granted: c.welcome_granted, balance_cents: Math.floor(c.balance * 100) / 100 } };
     }));
 
     r.delete<{ Params: { id: string } }>("/internal/v1/accounts/:id", idempotent(async (req) => {

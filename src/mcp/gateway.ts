@@ -3,6 +3,7 @@
  * one JSON-RPC message per POST, `Authorization: Bearer pai_…`. Every call is checked,
  * rate limited and metered here, then relayed to the computer, which checks it again.
  */
+import { chargeMcpAction } from "../billing.js";
 import { recent } from "./recent.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { bearer, type Ctx } from "../context.js";
@@ -154,6 +155,15 @@ export async function mcpRoutes(app: FastifyInstance, ctx: Ctx) {
       await ctx.hub.notify(session, rpc);
       recent.add({ key_id: key.key_id, method: String(rpc.method ?? "reply"), status: 202, ms: Date.now() - started, client: session.client_name });
       return reply.code(202).send();
+    }
+
+    // MCP billing: free actions first, then credits (outside AIs only; our own agent doesn't come through here).
+    if (rpc.method === "tools/call") {
+      const paid = await chargeMcpAction(ctx, key.account_id);
+      if (!paid.ok) {
+        usage({ tool: toolName(rpc), outcome: "refused", duration_ms: Date.now() - started }, { reason: "out_of_credits" });
+        return reply.code(402).send(rpcError(rpc.id, -32002, paid.message));
+      }
     }
 
     const useSse = rpc.method === "tools/call" && acceptsSse(req);

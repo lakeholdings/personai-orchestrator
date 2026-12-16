@@ -12,7 +12,7 @@ import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "./computer.js";
 import { ACTOR_SYSTEM, CLASSIFIER_SYSTEM, FINAL_CHECK_SYSTEM, PLANNER_SYSTEM, SUMMARY_SYSTEM, TARGET_CHECK_SYSTEM } from "./prompts.js";
 import type { Router } from "./router.js";
-import { checkCreditsLow } from "../billing.js";
+import { checkCreditsLow, expireAllMonthly } from "../billing.js";
 import { addEvent, chargeModelUse, creditBalance, updateTask, type TaskRow, type TaskStatus } from "./store.js";
 import type { ActorSession, ActorTurn, ModelChoice, Part, Provider, Role, ToolDef, ToolResult, Usage } from "./types.js";
 
@@ -525,6 +525,7 @@ export class AgentService {
   }
 
   private timer?: NodeJS.Timeout;
+  private lastExpiry = 0;
 
   /**
    * Restart safety with more than one server copy: each copy marks the tasks it is running as
@@ -538,6 +539,11 @@ export class AgentService {
       if (ids.length) await this.ctx.db.query(`update agent_tasks set updated_at = now() where id = any($1::text[])`, [ids]);
       const n = await this.sweep(staleS);
       if (n) this.ctx.log.warn({ tasks: n }, "failed tasks whose server stopped");
+      if (Date.now() - this.lastExpiry > 3600_000) {
+        this.lastExpiry = Date.now();
+        const e = await expireAllMonthly(this.ctx.db);
+        if (e) this.ctx.log.info({ accounts: e }, "expired last month's free credits");
+      }
     };
     this.timer = setInterval(() => void tick().catch((e) => this.ctx.log.error({ err: (e as Error).message }, "task housekeeping failed")), everyMs);
     this.timer.unref();
