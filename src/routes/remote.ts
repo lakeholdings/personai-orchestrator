@@ -62,10 +62,10 @@ async function api(method, path, body) {
 async function showSignIn(box, after) {
   const info = await fetch("/remote/info").then((r) => r.json()).catch(() => ({}));
   if (info.test_mode && info.password) {
-    box.innerHTML = '<form id="sf" class="signin"><p>Test server: enter the test console password.</p><input id="spw" type="password" placeholder="Password" autocomplete="current-password"><button>Sign in</button><div id="serr" class="err"></div></form>';
+    box.innerHTML = '<form id="sf" class="signin"><p>Test server: enter the test console password.</p><input id="spw" type="password" placeholder="Password" autocomplete="current-password"><label class="mute" style="display:flex;gap:8px;align-items:center;justify-content:center;font-size:14px"><input type="checkbox" id="srem" checked> Stay signed in on this device</label><button>Sign in</button><div id="serr" class="err"></div></form>';
     $("sf").onsubmit = async (e) => {
       e.preventDefault();
-      const r = await fetch("/test/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: $("spw").value.trim() }) });
+      const r = await fetch("/test/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: $("spw").value.trim(), remember: $("srem").checked }) });
       if (!r.ok) { $("serr").textContent = (await r.json().catch(() => ({}))).message || "Couldn't sign in."; return; }
       if (await signIn()) after();
     };

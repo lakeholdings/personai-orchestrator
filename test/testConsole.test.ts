@@ -75,6 +75,10 @@ describe("test console (local test server only)", () => {
       expect(ok.status).toBe(200);
       const cookie = ok.headers.get("set-cookie")!.split(";")[0]!;
       expect(ok.headers.get("set-cookie")).toContain("HttpOnly");
+      // Stays signed in for a year by default; "remember: false" lasts until the browser closes.
+      expect(ok.headers.get("set-cookie")).toContain(`Max-Age=${365 * 86400}`);
+      const once = await fetch(`${cloud.base}/test/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: pw, remember: false }) });
+      expect(once.headers.get("set-cookie")).not.toContain("Max-Age");
       expect((await fetch(`${cloud.base}/test`, { headers: { cookie } })).status).toBe(200);
       expect((await fetch(`${cloud.base}/test/api/session`, { method: "POST", headers: { cookie } })).status).toBe(200);
       expect((await fetch(`${cloud.base}/test`, { headers: { cookie: "pai_test_console=" + "0".repeat(64) } })).status).toBe(401);

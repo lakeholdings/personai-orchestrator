@@ -103,8 +103,12 @@ export async function testConsoleRoutes(app: FastifyInstance, ctx: Ctx, agent?: 
     const given = String((req.body as { password?: unknown } | null)?.password ?? "");
     if (!passwordOk(given)) return reply.code(401).send({ error: "wrong_password", message: "That isn't the password." });
     const secure = req.protocol === "https" ? "; Secure" : "";
+    // "Stay signed in" (the default): a year (browsers cap at 400 days), so a phone asks once.
+    // Off: until the browser closes. Changing the password signs everyone out.
+    const remember = (req.body as { remember?: unknown } | null)?.remember !== false;
+    const age = remember ? `; Max-Age=${365 * 86400}` : "";
     return reply
-      .header("set-cookie", `${COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${7 * 86400}${secure}`)
+      .header("set-cookie", `${COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Lax${age}${secure}`)
       .send({ ok: true });
   });
 

@@ -560,13 +560,14 @@ export const TEST_LOGIN_HTML = String.raw`<!DOCTYPE html>
   <div class="brand"><i></i>person.ai test server</div>
   <p>Enter the test console password. It's TEST_CONSOLE_PASSWORD in Render, under personai-test, Environment.</p>
   <input id="pw" type="password" placeholder="Password" autocomplete="current-password" autofocus>
+  <label style="display:flex;gap:8px;align-items:center;font-size:14px;color:#6b6560"><input type="checkbox" id="remember" checked> Stay signed in on this device</label>
   <button>Sign in</button>
   <div id="err" class="err"></div>
 </form>
 <script>
 document.getElementById("f").onsubmit = async (e) => {
   e.preventDefault();
-  const r = await fetch("/test/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: document.getElementById("pw").value.trim() }) });
+  const r = await fetch("/test/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: document.getElementById("pw").value.trim(), remember: document.getElementById("remember").checked }) });
   if (r.ok) { location.reload(); return; }
   const j = await r.json().catch(() => ({}));
   document.getElementById("err").textContent = j.message || "Couldn't sign in.";
