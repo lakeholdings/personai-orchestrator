@@ -230,6 +230,9 @@ const DO_STEPS: LiveFunction = {
   },
 };
 
+/** Said during a countdown, these stop the step (the app also stops it on mouse, keyboard, Esc or its Stop button). */
+const STOP_WORDS = /\b(stop|cancel|wait|hold on|don'?t|do not|no+)\b/i;
+
 export interface TalkDeps {
   ctx: Ctx;
   router: Router;
@@ -258,6 +261,8 @@ export class TalkSession {
   private aiBuf = "";
   /** The moderation verdict on what the person last said or typed; actions wait for it. */
   private modGate: Promise<Verdict> | null = null;
+  /** Risky steps counting down right now: saying "stop" cancels them. */
+  private counting = new Set<string>();
   private moderator?: Moderator;
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
@@ -462,6 +467,10 @@ export class TalkSession {
     this.gemini = g;
     g.on("audio", (pcm) => this.spoken && this.voice?.sendBinary(BIN.SPEECH, pcm));
     g.on("input_transcript", (text, final) => {
+      if (this.counting.size && STOP_WORDS.test(text)) {
+        for (const id of [...this.counting]) this.computer?.cancel(id);
+        this.log("countdown_cancelled", { by: "voice", steps: this.counting.size });
+      }
       if (final) {
         this.youBuf += text;
         this.screen(this.youBuf);
@@ -766,7 +775,17 @@ export class TalkSession {
     const computer = this.computer!;
     // After a tap on the phone, the MCP path runs at once; the app still counts down for anyone at the PC.
     const secs = risky && !(tapped && computer.kind === "mcp") ? this.countdownS : 0;
-    if (computer.kind === "app" || !secs) return computer.run(id, name, args, secs || undefined);
+    if (!secs) return computer.run(id, name, args, undefined);
+    this.counting.add(id);
+    try {
+      return await this.countdownThenRun(computer, id, name, args, secs);
+    } finally {
+      this.counting.delete(id);
+    }
+  }
+
+  private async countdownThenRun(computer: NonNullable<TalkSession["computer"]>, id: string, name: string, args: Record<string, unknown>, secs: number): Promise<Outcome> {
+    if (computer.kind === "app") return computer.run(id, name, args, secs);
     let cancelled = false;
     const prev = computer.cancel.bind(computer);
     computer.cancel = (cid: string) => {

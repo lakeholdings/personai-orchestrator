@@ -234,6 +234,14 @@ describe("Talk mode from the desktop app", () => {
     expect(await live.response("s3")).toMatchObject({ ok: false, status: "cancelled" });
     expect(checker.checks.length).toBe(3);
 
+    // Saying "stop" during the countdown cancels the step on the PC.
+    live.toolCall("s5", "click", { element: "Send" });
+    await c.next("action", (m) => m.id === "s5");
+    live.push({ serverContent: { inputTranscription: { text: "no stop" } } });
+    await c.next("cancel_action", (m) => m.id === "s5");
+    c.send({ type: "action_result", id: "s5", ok: false, status: "cancelled" });
+    expect(await live.response("s5")).toMatchObject({ ok: false, status: "cancelled" });
+
     // send_chat is a send by name, even without effect.
     live.toolCall("s4", "send_chat", { window: "Slack", to: "#general", text: "hi" });
     expect(await live.response("s4")).toMatchObject({ ok: false, blocked: true });
