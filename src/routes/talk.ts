@@ -80,12 +80,15 @@ export async function talkRoutes(app: FastifyInstance, ctx: Ctx, talk: TalkServi
       if (limited) return reply.code(429).send({ error: "rate_limited", message: "Too many sessions started. Wait a minute." });
       let deviceId = w.device_id;
       let origin: "app" | "remote" = "app";
+      let appTalkOff = false;
       if (!deviceId) {
         const d = b.data.device_id ? await deviceById(ctx.db, b.data.device_id) : null;
         if (!d || d.account_id !== w.account_id) return reply.code(404).send({ error: "not_found", message: "No such computer." });
         deviceId = d.id;
         origin = "remote";
         if (!(await ctx.hub.isOnline(d.id))) return reply.code(409).send({ error: "offline", message: "That computer is offline." });
+        // Apps from 0.1.6 say whether their Talk mode is on; off means the app won't join.
+        appTalkOff = d.last_status?.talk === false;
       } else if (b.data.device_id && b.data.device_id !== deviceId) {
         return reply.code(403).send({ error: "forbidden", message: "A computer can only start Talk for itself." });
       }
@@ -93,7 +96,7 @@ export async function talkRoutes(app: FastifyInstance, ctx: Ctx, talk: TalkServi
       if (a.free_seconds_left <= 0 && a.credits <= 0) {
         return reply.code(402).send({ error: "out_of_credits", message: "You're out of free Talk minutes. Add credits to keep talking." });
       }
-      const { session, ticket, computerTicket } = await talk.create({ account_id: w.account_id, device_id: deviceId, origin });
+      const { session, ticket, computerTicket } = await talk.create({ account_id: w.account_id, device_id: deviceId, origin, appTalkOff });
       if (computerTicket) {
         await ctx.hub.sendToDevice(deviceId, { type: "talk_join", session_id: session.id, ticket: computerTicket, ws_url: talk.wsUrl, origin: "remote" });
       }

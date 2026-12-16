@@ -99,7 +99,7 @@ export type ClientMsg = z.infer<typeof ClientMsg>;
 
 /** Messages the server sends (documented; listed here for reference and tests). */
 export type ServerMsg =
-  | { type: "ready"; session_id: string; role: "voice" | "computer" | "both"; model: string; computer: "app" | "mcp" | "waiting"; credits: number; free_seconds_left: number; spoken_replies: boolean; speed: Speed; frame_ms: number; tap_approve: boolean; profile: { instructions: boolean; memories: number } }
+  | { type: "ready"; session_id: string; role: "voice" | "computer" | "both"; model: string; computer: "app" | "mcp" | "waiting"; credits: number; free_seconds_left: number; spoken_replies: boolean; speed: Speed; frame_ms: number; tap_approve: boolean; profile: { instructions: boolean; memories: number }; resumed?: boolean; mcp_reason?: "talk_off" | "no_join" }
   | { type: "confirm"; id: string; action: string; title: string; effect: string; reason: string; timeout_s: number }
   | { type: "memory"; op: "saved" | "forgotten"; text: string; count: number }
   | { type: "computer"; state: "app" | "mcp" | "offline" }

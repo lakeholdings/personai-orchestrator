@@ -34,9 +34,10 @@ export class TalkService {
   }
 
   /** Starts a session for a computer; any session it already had ends. */
-  async create(p: { account_id: string; device_id: string; origin: "app" | "remote" }): Promise<{ session: TalkSession; ticket: string; computerTicket?: string }> {
+  /** `appTalkOff`: the PC said its Talk mode is off, so its app won't join a phone's session. */
+  async create(p: { account_id: string; device_id: string; origin: "app" | "remote"; appTalkOff?: boolean }): Promise<{ session: TalkSession; ticket: string; computerTicket?: string }> {
     for (const s of this.sessions.values()) if (s.row.device_id === p.device_id) await s.end("replaced", "A new Talk session started for this computer.");
-    const row = await createTalk(this.ctx.db, { ...p, model: this.ctx.config.GEMINI_LIVE_MODEL });
+    const row = await createTalk(this.ctx.db, { account_id: p.account_id, device_id: p.device_id, origin: p.origin, model: this.ctx.config.GEMINI_LIVE_MODEL });
     const session = new TalkSession(
       { ctx: this.ctx, router: this.router, agent: this.agent, makeComputer: this.makeComputer, onEnd: (s) => this.sessions.delete(s.id) },
       row,
@@ -47,7 +48,9 @@ export class TalkService {
       if (session.state === "waiting") void session.end("never_connected");
     }, TICKET_TTL_MS + 5000).unref?.();
     const ticket = this.issue(session.id, p.origin === "app" ? "both" : "voice");
-    const computerTicket = p.origin === "remote" ? this.issue(session.id, "computer") : undefined;
+    // A PC whose Talk mode is off would turn the join down: go straight to the MCP path.
+    if (p.origin === "remote" && p.appTalkOff) session.noAppJoin();
+    const computerTicket = p.origin === "remote" && !p.appTalkOff ? this.issue(session.id, "computer") : undefined;
     return { session, ticket, computerTicket };
   }
 

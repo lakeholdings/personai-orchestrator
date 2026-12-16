@@ -120,6 +120,8 @@ export const RelayIn = z.discriminatedUnion("type", [
     sessions: z.number(),
     app_version: z.string(),
     privacy_screen: z.boolean().default(false),
+    /** Talk mode is on in the app, so a Talk session started from the phone joins there. Apps before 0.1.6 don't say. */
+    talk: z.boolean().optional(),
   }),
   z.object({ type: z.literal("sessions_alive"), session_ids: z.array(z.string()) }),
   z.object({ type: z.literal("jobs"), jobs: z.array(z.unknown()), event: z.unknown().nullish() }),

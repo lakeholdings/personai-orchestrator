@@ -409,6 +409,7 @@ function onMsg(m) {
     s.live = true; $("stop").hidden = false; $("talk").textContent = open ? "Listening..." : "Hold to talk";
     $("talk").classList.toggle("live", open);
     $("st").textContent = "Live" + (m.computer === "mcp" ? " (remote tools, slower)" : "");
+    if (m.mcp_reason === "talk_off" && !m.resumed) note("Tip: turn on Talk mode in the person.ai app on this computer (Rules), and each step runs faster.");
     $("usage").textContent = Math.round(m.free_seconds_left / 60) + " free min left";
     if (m.profile && (m.profile.instructions || m.profile.memories)) note("Using your standing instructions" + (m.profile.memories ? " and " + m.profile.memories + " memories" : "") + ".");
     for (const t of s.pending.splice(0)) s.ws.send(JSON.stringify({ type: "text", text: t }));

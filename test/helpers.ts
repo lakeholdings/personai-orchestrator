@@ -177,7 +177,11 @@ export class FakePc {
       return Promise.resolve(seen);
     }
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`no ${type} frame`)), timeoutMs);
+      // A wait that timed out stops listening, so it can't take a later frame from the next wait.
+      const t = setTimeout(() => {
+        this.listeners = this.listeners.filter((x) => x !== l);
+        reject(new Error(`no ${type} frame`));
+      }, timeoutMs);
       const l = (f: any) => {
         if (f.type === type && !f.__taken) {
           f.__taken = true;

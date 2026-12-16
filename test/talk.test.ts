@@ -397,7 +397,7 @@ describe("Talk mode from a phone or browser", () => {
     const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
     const voice = await new TalkClient().open(r.body.ws_url);
     voice.send({ type: "hello" });
-    expect(await voice.next("ready")).toMatchObject({ computer: "mcp" });
+    expect(await voice.next("ready")).toMatchObject({ computer: "mcp", mcp_reason: "no_join" });
     const decls = live.setups.at(-1).tools[0].functionDeclarations;
     expect(decls.find((f: any) => f.name === "ghost_click").parameters.properties.x.type).toBe("NUMBER");
     expect(decls.some((f: any) => f.name === "get_ui_tree")).toBe(false);
@@ -430,6 +430,42 @@ describe("Talk mode from a phone or browser", () => {
     expect(voice.audio.some((b) => b[0] === BIN.SCREEN_VIEW)).toBe(true);
     voice.send({ type: "stop" });
     await voice.next("ended");
+    await pc.close();
+  });
+
+  it("goes straight to MCP when the PC says its Talk mode is off, and tells the phone how to go faster", async () => {
+    const pc = await new FakePc(h.wsBase, deviceToken).connect();
+    pc.answer = (_s, msg) => {
+      if (msg.method === "initialize") return { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", serverInfo: { name: "person.ai" } } };
+      if (msg.method === "tools/list") return { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ghost_screenshot", description: "see", inputSchema: { type: "object", properties: {} } }] } };
+      if (msg.method === "tools/call") return { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] } };
+      return null;
+    };
+    const status = (talk: boolean) => pc.send({ type: "status", paused: false, user_active: false, sessions: 0, app_version: "0.1.6", talk });
+    const talkOn = async () => (await h.db.query("select last_status from devices where id = $1", [deviceId])).rows[0]?.last_status?.talk;
+    status(false);
+    await waitFor(async () => (await talkOn()) === false, 3000);
+    const r = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    expect(r.status).toBe(201);
+    const voice = await new TalkClient().open(r.body.ws_url);
+    voice.send({ type: "hello" });
+    expect(await voice.next("ready")).toMatchObject({ computer: "mcp", mcp_reason: "talk_off" });
+    // The app wasn't asked to join: it would have said no.
+    await expect(pc.next("talk_join", 300)).rejects.toThrow();
+    voice.send({ type: "stop" });
+    await voice.next("ended");
+    // Talk mode on again: the next session asks the app to join.
+    status(true);
+    await waitFor(async () => (await talkOn()) === true, 3000);
+    const r2 = await json(h, "POST", "/v1/talk/sessions", { device_id: deviceId }, user);
+    const join = await pc.next("talk_join");
+    expect(join.session_id).toBe(r2.body.session_id);
+    const voice2 = await new TalkClient().open(r2.body.ws_url);
+    voice2.send({ type: "hello" });
+    const ready2 = await voice2.next("ready");
+    expect(ready2.mcp_reason).toBe("no_join");
+    voice2.send({ type: "stop" });
+    await voice2.next("ended");
     await pc.close();
   });
 

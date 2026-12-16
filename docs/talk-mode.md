@@ -37,6 +37,12 @@ step and every 3 s. That path is slower, but it works with today's app. An app w
 already open but whose `hello` hasn't come yet (it sends it once its engine is up) gets up to
 `TALK_JOIN_HELLO_WAIT_MS` more (default 10 s); if that socket closes, the MCP path starts at once.
 
+Apps from 0.1.6 say in their relay `status` frame whether Talk mode is on (`"talk": true|false`).
+When it's off the app would turn the join down, so the server sends no `talk_join` and doesn't wait:
+it drives the PC through MCP at once. The phone's `ready` then carries `"mcp_reason":"talk_off"`
+(or `"no_join"` when an app didn't join in time), and the phone page suggests turning Talk mode on
+in the app for faster steps. Older apps don't send `talk`, so the server waits for them as before.
+
 Other endpoints:
 - `GET /v1/talk` returns availability, the model, the countdown length and the allowance.
 - `GET /v1/talk/sessions` lists sessions.

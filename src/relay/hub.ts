@@ -176,7 +176,7 @@ export class RelayHub {
       case "status":
         await recordStatus(this.db, device.id, {
           paused: f.paused, user_active: f.user_active, sessions: f.sessions,
-          app_version: f.app_version, privacy_screen: f.privacy_screen, at: nowIso(),
+          app_version: f.app_version, privacy_screen: f.privacy_screen, talk: f.talk, at: nowIso(),
         });
         break;
       case "jobs":

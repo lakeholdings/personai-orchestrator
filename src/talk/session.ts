@@ -269,6 +269,10 @@ export class TalkSession {
   private counting = new Set<string>();
   /** The wait for the PC's app is over (it's driven through MCP); a late join is refused. */
   private joinClosed = false;
+  /** The PC's app won't join (its Talk mode is off): no wait before the MCP path. */
+  private skipJoin = false;
+  /** Why a phone's session drives the PC through MCP instead of its app (shown on the phone). */
+  private mcpReason: "talk_off" | "no_join" | null = null;
   private moderator?: Moderator;
   private timings = { run: [] as number[], check: [] as number[] };
   /** The phone lost its connection; the session waits this long for it to come back. */
@@ -422,8 +426,17 @@ export class TalkSession {
     await this.start();
   }
 
+  noAppJoin(): void {
+    this.skipJoin = true;
+  }
+
   private async waitForComputer(): Promise<void> {
     if (this.computer) return;
+    if (this.skipJoin) {
+      this.joinClosed = true;
+      this.mcpReason = "talk_off";
+      return this.useMcp();
+    }
     const wait = (ms: number) =>
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, ms);
@@ -443,7 +456,12 @@ export class TalkSession {
     this.joinWaiter = undefined;
     if (this.computer) return;
     this.joinClosed = true;
-    // The app didn't join: drive the computer through MCP.
+    this.mcpReason = "no_join";
+    return this.useMcp();
+  }
+
+  /** Drive the computer through its MCP tools: its app isn't joining. */
+  private async useMcp(): Promise<void> {
     const c = new McpComputer(this.deps.makeComputer?.(this.row.account_id, this.row.device_id) ?? new Computer(this.deps.ctx, this.row.account_id, this.row.device_id));
     await c.open();
     this.computer = c;
@@ -551,7 +569,7 @@ export class TalkSession {
     const free = this.freeLeft();
     const credits = await creditBalance(this.deps.ctx.db, this.row.account_id);
     for (const l of this.legs()) l.send(this.readyFor(l, credits));
-    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model, speed: this.speed, tap_approve: this.tapApprove });
+    this.log("started", { computer: computer.kind, origin: this.row.origin, model: this.model, speed: this.speed, tap_approve: this.tapApprove, ...(this.mcpReason ? { mcp_reason: this.mcpReason } : {}) });
     this.meterTimer = setInterval(() => void this.meter(), 10_000);
     if (computer instanceof McpComputer && computer.screenshotTool) this.shotTimer = setInterval(() => void this.mcpScreenshot(), 3000);
     if (computer instanceof McpComputer) void this.mcpScreenshot();
@@ -564,6 +582,7 @@ export class TalkSession {
       speed: this.speed, frame_ms: speedProfile(this.speed, this.cfg.TALK_COUNTDOWN_S).frameMs, tap_approve: this.tapApprove && l.role === "voice",
       profile: { instructions: this.hasInstructions, memories: this.memories },
       ...(resumed ? { resumed: true } : {}),
+      ...(this.mcpReason && l.role === "voice" ? { mcp_reason: this.mcpReason } : {}),
     };
   }
 
