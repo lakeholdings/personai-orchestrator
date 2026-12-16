@@ -3,6 +3,7 @@
  * the computer, risky steps are checked by the careful model first, long jobs are handed to the
  * hosted agent, and live minutes are metered.
  */
+import { Moderator, refusal, type Verdict } from "../moderation/policy.js";
 import WebSocket from "ws";
 import type { Ctx } from "../context.js";
 import { Computer, imagesOf, textOf } from "../agent/computer.js";
@@ -255,6 +256,9 @@ export class TalkSession {
   private uiTree?: { window?: string; tree: unknown };
   private youBuf = "";
   private aiBuf = "";
+  /** The moderation verdict on what the person last said or typed; actions wait for it. */
+  private modGate: Promise<Verdict> | null = null;
+  private moderator?: Moderator;
   private recent: string[] = [];
   private rules: { id: string; when: string; then: string }[] = [];
   private taskId?: string;
@@ -458,7 +462,10 @@ export class TalkSession {
     this.gemini = g;
     g.on("audio", (pcm) => this.spoken && this.voice?.sendBinary(BIN.SPEECH, pcm));
     g.on("input_transcript", (text, final) => {
-      if (final) this.youBuf += text;
+      if (final) {
+        this.youBuf += text;
+        this.screen(this.youBuf);
+      }
       this.broadcast({ type: "transcript", who: "you", text, final });
     });
     g.on("output_transcript", (text) => {
@@ -551,6 +558,7 @@ export class TalkSession {
       case "text":
         this.recent.push(`Person (typed): ${m.text}`);
         this.log("you", { text: m.text, typed: true });
+        this.screen(m.text);
         return this.gemini?.sendText(m.text);
       case "activity":
         return this.gemini?.activity(m.state);
@@ -620,7 +628,37 @@ export class TalkSession {
     }
   }
 
+  /**
+   * Moderation (docs/moderation.md): screen what the person just said or typed. Actions wait for
+   * the verdict, so a refused request never reaches the PC; the refusal holds until they ask
+   * for something else.
+   */
+  private screen(text: string) {
+    this.moderator ??= this.deps.agent?.moderator ?? new Moderator(this.deps.router, this.deps.ctx.log);
+    const p: Promise<Verdict> = this.moderator.check(text).then((v) => {
+      if (!v.allow && this.modGate === p && this.state === "live") {
+        const body = refusal(v);
+        this.log("moderation", { category: v.category, reason: v.reason ?? null });
+        this.computer?.overlay("show_card", { title: "person.ai can't do that", body });
+        if (this.row.origin === "remote" && this.voice && this.voice !== this.compLeg) this.voice.send({ type: "overlay", op: "show_card", args: { title: "person.ai can't do that", body } });
+        this.gemini?.sendNote(`[person.ai policy: ${body} Tell the person that in one short sentence and take no action for this request.]`, true);
+      }
+      return v;
+    });
+    this.modGate = p;
+  }
+
+  private async screened(): Promise<Record<string, unknown> | null> {
+    const v = await this.modGate;
+    return v && !v.allow ? { ok: false, refused: true, error: refusal(v) } : null;
+  }
+
   private async handleCall(c: { id: string; name: string; args: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    const acts = ["hand_off_task", "do_steps", "remember"].includes(c.name) || this.computer?.actions.find((a) => a.name === c.name)?.kind === "act";
+    if (acts) {
+      const no = await this.screened();
+      if (no) return no;
+    }
     switch (c.name) {
       case "get_ui_tree": {
         if (!this.uiTree) return { ok: false, error: "No accessibility snapshot yet." };

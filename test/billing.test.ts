@@ -125,3 +125,63 @@ describe("restart safety", () => {
     expect(await taskSlotProblem(h.db, "acct_sweep", a)).toBeNull();
   });
 });
+
+describe("MCP billing", () => {
+  it("is free up to the monthly quota, then 1 credit per started group of 10, and refuses when it can't pay", async () => {
+    const { chargeMcpAction, monthOf } = await import("../src/billing.js");
+    await seedAccount(h, "acct_mcp");
+    const c = { ...ctx, config: { ...ctx.config, MCP_FREE_ACTIONS_PER_MONTH: 5, MCP_CREDITS_PER_10_ACTIONS: 1 } } as Ctx;
+    for (let i = 0; i < 5; i++) expect((await chargeMcpAction(c, "acct_mcp")).ok).toBe(true);
+    // Free quota used and no credits: the 6th action is refused and not counted.
+    const refused = await chargeMcpAction(c, "acct_mcp");
+    expect(refused.ok).toBe(false);
+    expect((await h.db.query(`select n from mcp_action_counts where account_id = 'acct_mcp' and month = $1`, [monthOf()])).rows[0].n).toBe(5);
+    await credit("acct_mcp", { credit_id: "cs_mcp", amount_cents: 10, reason: "purchase" });
+    for (let i = 0; i < 10; i++) expect((await chargeMcpAction(c, "acct_mcp")).ok).toBe(true); // actions 6-15: one group
+    expect(await creditBalance(h.db, "acct_mcp")).toBe(9);
+    expect((await chargeMcpAction(c, "acct_mcp")).ok).toBe(true); // action 16 starts group 2
+    expect(await creditBalance(h.db, "acct_mcp")).toBe(8);
+    const ledger = await h.db.query(`select count(*)::int as n from credit_ledger where account_id = 'acct_mcp' and kind = 'mcp_use'`);
+    expect(ledger.rows[0].n).toBe(2);
+  });
+});
+
+describe("monthly free credits", () => {
+  it("take back last month's unspent free credits once, after use is counted first", async () => {
+    const { expireMonthlyCredits, prevMonth, monthOf } = await import("../src/billing.js");
+    await seedAccount(h, "acct_month");
+    const last = prevMonth(monthOf());
+    const mid = new Date(Date.UTC(Number(last.slice(0, 4)), Number(last.slice(4)) - 1, 15)).toISOString();
+    await credit("acct_month", { credit_id: `monthly_acct_month_${last}`, amount_cents: 100, reason: "monthly", at: mid });
+    await credit("acct_month", { credit_id: "cs_m", amount_cents: 1000, reason: "purchase", at: mid });
+    await h.db.query(`insert into credit_ledger (account_id, credits, kind, ref, created_at) values ('acct_month', -30, 'model_use', 'x1', $1)`, [mid]);
+    expect(await creditBalance(h.db, "acct_month")).toBe(1070);
+    expect(await expireMonthlyCredits(h.db, "acct_month", last)).toBe(70);
+    expect(await expireMonthlyCredits(h.db, "acct_month", last)).toBe(0);
+    expect(await creditBalance(h.db, "acct_month")).toBe(1000);
+    // This month's grant is untouched until the month ends.
+    await credit("acct_month", { credit_id: `monthly_acct_month_${monthOf()}`, amount_cents: 100, reason: "monthly" });
+    expect(await creditBalance(h.db, "acct_month")).toBe(1100);
+  });
+});
+
+describe("phone verification and the welcome bonus", () => {
+  it("grants 500 once per phone number, even across accounts and repeated callbacks", async () => {
+    await seedAccount(h, "acct_ph1");
+    await seedAccount(h, "acct_ph2");
+    const start = await internal(h, "POST", "/internal/v1/accounts/acct_ph1/phone/start", { phone: "(555) 010-2030" });
+    expect(start.body).toMatchObject({ ok: true, phone: "+15550102030" });
+    const code = start.body.test_code as string;
+    expect((await internal(h, "POST", "/internal/v1/accounts/acct_ph1/phone/verify", { phone: "5550102030", code: "000000" === code ? "111111" : "000000" })).status).toBe(400);
+    const ok = await internal(h, "POST", "/internal/v1/accounts/acct_ph1/phone/verify", { phone: "5550102030", code });
+    expect(ok.body).toMatchObject({ ok: true, welcome_granted: true, balance_cents: 500 });
+    const again = await internal(h, "POST", "/internal/v1/accounts/acct_ph1/phone/verify", { phone: "5550102030", code });
+    expect(again.body).toMatchObject({ welcome_granted: false, balance_cents: 500 });
+    // The verified number can text this account's PCs.
+    expect((await h.db.query(`select account_id from sms_senders where phone = '+15550102030'`)).rows[0]?.account_id).toBe("acct_ph1");
+    // Same number on another account: verified, but no second bonus.
+    const s2 = await internal(h, "POST", "/internal/v1/accounts/acct_ph2/phone/start", { phone: "+1 555 010 2030" });
+    const v2 = await internal(h, "POST", "/internal/v1/accounts/acct_ph2/phone/verify", { phone: "+15550102030", code: s2.body.test_code });
+    expect(v2.body).toMatchObject({ ok: true, welcome_granted: false, balance_cents: 0 });
+  });
+});

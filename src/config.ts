@@ -97,6 +97,12 @@ const Env = z.object({
   FREE_CONCURRENT_TASKS: z.coerce.number().int().min(1).default(1),
   /** credits_low goes to the website when the balance drops under this many credits (auto-refill default). */
   CREDITS_LOW_BELOW: z.coerce.number().min(0).default(200),
+  /** MCP billing (proposed D01): outside-AI tool calls free up to this many a month per account... */
+  MCP_FREE_ACTIONS_PER_MONTH: z.coerce.number().int().min(0).default(1000),
+  /** ...then this many credits per started group of 10 calls (0 turns MCP billing off). */
+  MCP_CREDITS_PER_10_ACTIONS: z.coerce.number().min(0).default(1),
+  /** Welcome bonus after phone verification, once per phone number (proposed D01). */
+  WELCOME_CREDITS: z.coerce.number().min(0).default(500),
   // ---- SMS requests via Sendblue (docs/sms.md). Off unless the key, secret and number are set.
   SENDBLUE_API_KEY_ID: z.string().optional(),
   SENDBLUE_API_SECRET_KEY: z.string().optional(),

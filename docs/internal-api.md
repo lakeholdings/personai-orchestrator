@@ -76,6 +76,14 @@ The orchestrator maps this to `subscription` in `GET /v1/device/state`. Within 6
 
 Auto top-up works like this. When the balance falls below `when_below_cents`, the orchestrator sends a `credits_low` event (§4). Replit charges `amount_cents` to the saved card, then calls this endpoint. If the charge fails, Replit sends nothing. Hosted AI pauses at zero, with a "top up to continue" message, and outside AIs keep working because they don't use our models.
 
+### Phone verification and the welcome bonus
+`POST /accounts/{account_id}/phone/start` `{ "phone": "+15551234567" }` ← `200 { "ok": true, "phone": "+15551234567" }`. We text a 6-digit code (10 minutes, at most 5 codes an hour per account). Test servers without Sendblue also return `test_code`.
+`POST /accounts/{account_id}/phone/verify` `{ "phone": "…", "code": "123456" }` ← `200 { "ok": true, "welcome_granted": true, "balance_cents": 500 }` or `400 bad_code`. The welcome bonus (`WELCOME_CREDITS`, default 500) is granted here, once per phone number across all accounts, so the website must not post a `welcome` credit itself. The verified number can also text the account's PCs (SMS requests).
+
+### Monthly free credits and MCP billing
+Post the monthly grant on the 1st (UTC) as a `monthly` credit with `credit_id` `monthly_<account_id>_<yyyymm>`. Free credits don't roll over: what's left of a month's grant after that month's use is taken back once (ledger kind `expire`) when the next grant arrives or within the hour after the month ends, so free credits are effectively spent first.
+Outside AIs' MCP tool calls are free up to `MCP_FREE_ACTIONS_PER_MONTH` (1,000) per account per month, then cost `MCP_CREDITS_PER_10_ACTIONS` (1) per started group of 10 (ledger kind `mcp_use`). A call that would start an unpaid group is refused with HTTP 402 and JSON-RPC error -32002. The hosted agent and Talk are charged by model use instead.
+
 ### Delete an account
 `DELETE /accounts/{account_id}` ← `202`. This unlinks every computer, revokes every key, deletes BYOK keys and files, and keeps only the usage records the law requires (with no prompts or pictures). It finishes within 30 days.
 

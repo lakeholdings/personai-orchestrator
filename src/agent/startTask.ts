@@ -5,6 +5,7 @@
 import type { Ctx } from "../context.js";
 import type { DeviceRow } from "../store/devices.js";
 import type { AgentService } from "./runner.js";
+import { refusal } from "../moderation/policy.js";
 import { taskSlotProblem } from "../billing.js";
 import { createTask, creditBalance, type TaskRow } from "./store.js";
 
@@ -15,6 +16,8 @@ export type StartResult =
 export async function startTaskFor(ctx: Ctx, agent: AgentService, accountId: string, d: DeviceRow, prompt: string): Promise<StartResult> {
   await agent.router.prepare();
   if (!agent.router.ready) return { ok: false, status: 503, error: "agent_not_ready", message: "The assistant has no AI model keys set up yet." };
+  const v = await agent.moderator?.check(prompt);
+  if (v && !v.allow) return { ok: false, status: 422, error: "refused", message: refusal(v) };
   if ((await creditBalance(ctx.db, accountId)) <= 0) return { ok: false, status: 402, error: "out_of_credits", message: "Add credits to run a task." };
   const slot = await taskSlotProblem(ctx.db, accountId, d.id);
   if (slot) return { ok: false, status: 409, error: "busy", message: slot };
